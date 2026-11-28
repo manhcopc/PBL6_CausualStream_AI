@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -8,7 +7,7 @@ from app.api.internal.routes import router
 from app.api.v1.routes import router as streaming_router
 from app.core.config import get_settings
 from app.core.errors import ServiceError, service_error_handler
-from app.inference.providers import RealInferenceProvider, build_provider
+from app.inference.providers import OpenAIInferenceProvider, build_provider
 from app.sessions.manager import InferenceSessionManager
 from app.streaming.manager import StreamingManager
 
@@ -17,13 +16,20 @@ logging.basicConfig(level=settings.log_level.upper())
 provider = build_provider(settings)
 manager = InferenceSessionManager(provider, settings)
 streaming_manager = StreamingManager(settings, provider)
+manager.on_provider_change = lambda selected: setattr(streaming_manager, "provider", selected)
+manager.before_release = streaming_manager.wait_for_inference
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    if isinstance(provider, RealInferenceProvider):
-        await asyncio.to_thread(provider.load)
-    yield
+    try:
+        if isinstance(provider, OpenAIInferenceProvider):
+            provider.load()
+        # Checkpoints are loaded when the first LIVE session selects a model.
+        yield
+    finally:
+        if isinstance(provider, OpenAIInferenceProvider):
+            await provider.close()
 
 app = FastAPI(
     title="CausalStream AI Inference Service",

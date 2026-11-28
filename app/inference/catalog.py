@@ -1,0 +1,70 @@
+"""Stable model identifiers and capture profiles shared through the API."""
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+from app.core.config import Settings
+
+ROOT = Path(__file__).resolve().parents[2]
+PBL6_WEIGHTS = ROOT / "PBL6_AI" / "pbl6_ai_package" / "weights"
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    model_id: str
+    name: str
+    sample_frames: int
+    frame_interval_ms: int
+    window_ms: int
+    inference_interval_ms: int
+    output_types: tuple[str, ...]
+    required_paths: tuple[Path, ...]
+
+    @property
+    def available(self) -> bool:
+        if not all(path.is_file() for path in self.required_paths):
+            return False
+        if self.model_id == "full075":
+            try:
+                manifest = json.loads(self.required_paths[1].read_text(encoding="utf-8"))
+                return all((self.required_paths[1].parent / name).is_file()
+                           for name in manifest["files"])
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+        return True
+
+    def as_dict(self, active_model_id: str | None) -> dict:
+        return {
+            "model_id": self.model_id,
+            "name": self.name,
+            "available": self.available,
+            "loaded": self.model_id == active_model_id,
+            "sample_frames": self.sample_frames,
+            "frame_interval_ms": self.frame_interval_ms,
+            "window_ms": self.window_ms,
+            "inference_interval_ms": self.inference_interval_ms,
+            "output_types": list(self.output_types),
+        }
+
+
+def model_catalog(settings: Settings) -> dict[str, ModelSpec]:
+    full = Path(settings.model_checkpoint_path) if settings.model_checkpoint_path else ROOT / "PBL6_Full075_Test_077" / "model075"
+    scratch = Path(settings.scratch110k_checkpoint_path) if settings.scratch110k_checkpoint_path else ROOT / "models" / "scratch110k" / "cap_110k_best.pt"
+    vocab = Path(settings.scratch110k_vocab_path) if settings.scratch110k_vocab_path else ROOT / "models" / "scratch110k" / "vocab_40k.json"
+    specs = [
+        ModelSpec("full075", "Full075 Qwen3-VL-2B", 4, 500, 1500, 3000, ("caption",), (full / "model.safetensors", full / "full-manifest.json")),
+        ModelSpec("scratch110k", "Scratch110k Conv3D Transformer", 16, 250, settings.scratch110k_window_ms, settings.scratch110k_interval_ms, ("caption",), (scratch, vocab)),
+    ]
+    for key, name in (
+        ("online_lvc_chapter_scratch", "OnlineLVC Chapter Scratch"),
+        ("online_lvc_scratch", "OnlineLVC Scratch"),
+        ("temporal_attn_scratch", "Temporal Attention Scratch"),
+        ("s2vt_scratch", "S2VT Scratch"),
+    ):
+        paths = [PBL6_WEIGHTS / f"{key}.pt", PBL6_WEIGHTS / "vocabulary.json"]
+        if key == "online_lvc_chapter_scratch":
+            paths.append(PBL6_WEIGHTS / "chapter_vocabulary.json")
+        specs.append(ModelSpec(f"pbl6:{key}", name, 8, 250, 1750, 1500,
+                               ("micro_step", "scene_popup", "chapter_summary"), tuple(paths)))
+    return {spec.model_id: spec for spec in specs}

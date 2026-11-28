@@ -1,0 +1,117 @@
+{
+  "package": "pbl6-online-lvc-ai-zero-pretrain",
+  "version": "2.0.0-run020-wide-v4",
+  "zero_pretrain": true,
+  "vocabulary_sha256": "759460721befa74e17d19e358f924026c11b58ec574dc8f61c7b84c2e78f5b6d",
+  "models": {
+    "online_lvc_scratch": {
+      "file": "online_lvc_scratch.pt",
+      "size_mb": 63.62,
+      "stripped_from_mb": 190.92,
+      "sha256": "28112de2f7335cb321d525153e18baa6aa3ecb1c5e3ad51433d7f653ea6b44a4",
+      "source_checkpoint_sha256": "d97f2e58010f2a866f0232e2901240c2de2efbc14e117be4bf0a31e77183d249",
+      "initialization": "random",
+      "zero_pretrain": true,
+      "epoch": 11,
+      "val_metrics": {
+        "val_active_36": 10,
+        "val_closed_36": 11,
+        "silence_12": 1,
+        "LS": 0.22916666666666666,
+        "wLS": 0.18223241432804965,
+        "hLS": 0.2,
+        "hwLS": 0.1637461506155964
+      }
+    },
+    "temporal_attn_scratch": {
+      "file": "temporal_attn_scratch.pt",
+      "size_mb": 54.37,
+      "stripped_from_mb": 163.16,
+      "sha256": "92b32ccbb693b85d9baff023c228b5540c93981f5a97f4ac9b695b3fc2a10137",
+      "source_checkpoint_sha256": "2a23642548106783866cee79b67ce890fd7c6428c736d41fc5f28662055760ee",
+      "initialization": "random",
+      "zero_pretrain": true,
+      "epoch": 30,
+      "val_metrics": {
+        "val_active_36": 11,
+        "val_closed_36": 12,
+        "silence_12": 1,
+        "LS": 0.25,
+        "wLS": 0.19879899744878143,
+        "hLS": 0.8,
+        "hwLS": 0.6549846024623855
+      }
+    },
+    "s2vt_scratch": {
+      "file": "s2vt_scratch.pt",
+      "size_mb": 50.71,
+      "stripped_from_mb": 152.15,
+      "sha256": "c275b3b5fcb910a4b9cf8e3cc38d772e30707dc397f6ed0d043be7195af7e830",
+      "source_checkpoint_sha256": "669fd09749f58ba7feb5cf8be62c45fa5e7a01bcbc4384d53e42e0099005bbcb",
+      "initialization": "random",
+      "zero_pretrain": true,
+      "epoch": 59,
+      "val_metrics": {
+        "val_active_36": 12,
+        "val_closed_36": 12,
+        "silence_12": 0,
+        "LS": 0.25,
+        "wLS": 0.19470019576785122,
+        "hLS": 0.2,
+        "hwLS": 0.13406400920712788
+      }
+    },
+    "online_lvc_chapter_scratch": {
+      "file": "online_lvc_chapter_scratch.pt",
+      "size_mb": 74.52,
+      "sha256": "673c9ccaaebb0fc369397e8fa95b234f69e9a776072092b174df985c08f6e394",
+      "initialization": "random",
+      "zero_pretrain": true,
+      "training_run": "run020_fixed_camera_wide_v4",
+      "epoch": 23,
+      "vocab_size": 14406,
+      "charades_metrics": {
+        "bleu1": 0.31020408163265306,
+        "bleu2": 0.18476279733796094,
+        "bleu3": 0.11643699282842468,
+        "bleu4": 0.05826236285304738,
+        "meteor": 0.24433413907009768,
+        "rouge_l": 0.3163036400781499,
+        "cider": 0.21130285923425463,
+        "avg_pred_words": 6.805555555555555
+      },
+      "charades_wLS": 0.20303265899417638,
+      "charades_grounding": {
+        "evaluated": 36,
+        "real_better_than_other_rate": 0.5,
+        "real_better_than_black_rate": 1.0,
+        "mean_other_margin": -0.005265358421537612,
+        "mean_black_margin": 5.289579201075766
+      },
+      "cctv_metrics": {
+        "bleu1": 0.13362630344174484,
+        "bleu2": 0.06791253693395828,
+        "bleu3": 0.03516886247123017,
+        "bleu4": 0.01603061785492731,
+        "meteor": 0.11357336943456202,
+        "rouge_l": 0.15352059020241418,
+        "cider": 0.10257797858565315,
+        "avg_pred_words": 8.958333333333334
+      },
+      "cctv_wLS": 0.22033512427715038,
+      "cctv_silence_specificity": 0.5833333333333334,
+      "cctv_grounding": {
+        "evaluated": 96,
+        "real_better_than_other_rate": 0.5520833333333334,
+        "real_better_than_black_rate": 1.0,
+        "mean_other_margin": 0.00928401326139768,
+        "mean_black_margin": 6.941283028572798
+      },
+      "boundary_f1_4s": 0.6114725014784151,
+      "boundary_f1_4s_uca": 0.6762177650429799,
+      "boundary_f1_4s_charades": 0.6899563318777292
+    }
+  },
+  "chapter_vocabulary_sha256": "3dfed043c3fe744b41c2692fc4db18e49c22c0b4fb5322d64a2fca2625eaba7a",
+  "chapter_vocab_size": 14406
+}

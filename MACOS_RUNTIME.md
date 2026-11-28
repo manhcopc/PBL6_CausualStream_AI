@@ -18,6 +18,18 @@ python -m pip install -e '.[dev,real]'
 cp .env.example .env
 ```
 
+Để bật khung nhận diện người, cài thêm ONNX Runtime và đặt đường dẫn tới file detector từ gói `PBL6_PersonStream075_BE_FE` đã nhận:
+
+```bash
+python -m pip install -e '.[dev,real,person]'
+```
+
+```dotenv
+PERSON_DETECTOR_PATH=PBL6_PersonStream075_BE_FE/models/yolox_tiny.onnx
+```
+
+`PERSON_DETECTOR_PATH` là tùy chọn. Khi không đặt, luồng caption toàn cảnh giữ nguyên. Model YOLOX được kiểm tra SHA256 khi tải; không đưa nguyên gói bàn giao hoặc file model vào Git. Detector và ByteTrack có bộ lọc ngoại hình chạy CPU, Full075 chạy MPS. Bản cập nhật PersonStream dùng lại checkpoint Full075 cũ, không có weights mới. Với detector được bật, AI dựng đúng lưới `target_detail_grid` 4 frame từ gói PersonStream, truyền cả các khung người khác để kiểm tra vùng mục tiêu, rồi dùng prompt `TargetDetailProcessor` của gói. Nếu kiểm tra hình học báo mục tiêu quá nhỏ, bị cắt hoặc chồng lồng với người khác, AI trả `UNKNOWN` trước khi gọi mô hình. Mỗi lần suy luận chỉ tạo caption cho một track; các track được quan sát liên tục được phục vụ luân phiên. Caption mang `subject_track_id` và `subject_generation`, còn `UNKNOWN` không được ghi thành caption. Khung người được gửi qua WebSocket trước khi Full075 xử lý caption. Trong lúc Full075 đang suy luận, client vẫn giữ một frame đang chờ nên khung có thể hết hạn và biến mất; đây chưa phải luồng bbox liên tục khi caption chậm. Gán hành động cho đúng người cần được kiểm thử bằng video có nhiều người, nhất là khi người che khuất hoặc giao nhau.
+
 Trong `.env`, đặt:
 
 ```dotenv

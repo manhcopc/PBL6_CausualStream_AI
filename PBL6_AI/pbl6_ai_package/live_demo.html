@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PBL6 Online Live Video Captioning — 100% Zero-Pretrain Live Demo</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #1e293b;
+      --border: #283548;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --green: #10b981;
+      --cyan: #06b6d4;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --blue: #3b82f6;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: linear-gradient(90deg, #0f172a, #111c33);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+    .badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .badge-green { background: rgba(16,185,129,0.18); color: #34d399; border: 1px solid rgba(16,185,129,0.45); }
+    .badge-cyan { background: rgba(6,182,212,0.16); color: #22d3ee; border: 1px solid rgba(6,182,212,0.4); }
+    .controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    select, input[type="number"], button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12.5px;
+      outline: none;
+    }
+    input[type="number"] { width: 58px; text-align: center; }
+    label.ctrl-lbl { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+      transition: transform 0.08s ease, background 0.15s ease;
+    }
+    button:hover { background: #2a3a52; }
+    button:active { transform: scale(0.98); }
+    .btn-primary { background: #0d9488; border-color: #14b8a6; color: #fff; }
+    .btn-primary:hover { background: #0f766e; }
+    .btn-amber { background: #b45309; border-color: #f59e0b; color: #fff; }
+    .btn-amber:hover { background: #92400e; }
+    .btn-danger { background: #991b1b; border-color: #ef4444; color: #fff; }
+    .btn-danger:hover { background: #7f1d1d; }
+
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1.85fr) minmax(330px, 1fr);
+      gap: 14px;
+      padding: 14px 18px;
+      max-width: 1680px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    @media (max-width: 1024px) { main { grid-template-columns: 1fr; } }
+
+    .stage-card, .side-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .stage-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #020617;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas#liveCanvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+    }
+    .hud-top-left {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      pointer-events: none;
+    }
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      backdrop-filter: blur(6px);
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      width: fit-content;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); box-shadow: 0 0 8px var(--red); animation: pulse 1.2s infinite; }
+    .dot.idle { background: var(--muted); box-shadow: none; animation: none; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    .progress-pill {
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(6, 182, 212, 0.35);
+      padding: 6px 11px;
+      border-radius: 10px;
+      font-size: 12px;
+      min-width: 245px;
+    }
+    .pbar-bg { height: 5px; background: #1e293b; border-radius: 99px; overflow: hidden; margin-top: 5px; }
+    .pbar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--cyan), var(--green)); transition: width 0.25s linear; }
+
+    /* Popup Toasts on Video */
+    .toast-stack {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      width: min(410px, 48%);
+      pointer-events: none;
+      z-index: 10;
+    }
+    .toast {
+      border-radius: 10px;
+      padding: 10px 13px;
+      backdrop-filter: blur(8px);
+      box-shadow: 0 10px 26px rgba(0,0,0,0.48);
+      animation: slideIn 0.25s ease-out;
+      border-left: 4px solid var(--cyan);
+    }
+    .toast.popup-scene {
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid rgba(245, 158, 11, 0.55);
+      border-left: 5px solid var(--amber);
+    }
+    .toast.popup-summary {
+      background: rgba(6, 46, 39, 0.94);
+      border: 1px solid rgba(16, 185, 129, 0.65);
+      border-left: 5px solid var(--green);
+    }
+    .toast-tag { font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 3px; }
+    .toast.popup-scene .toast-tag { color: #fbbf24; }
+    .toast.popup-summary .toast-tag { color: #34d399; }
+    .toast-title { font-size: 13.5px; font-weight: 700; line-height: 1.35; color: #fff; }
+    .toast-sub { font-size: 11.5px; color: #cbd5e1; margin-top: 3px; }
+    @keyframes slideIn { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: translateX(0); } }
+
+    .stage-footer {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .stage-footer strong { color: var(--text); }
+
+    /* Right Side Telemetry & Chapters */
+    .side-col { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+    .card-hdr {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: rgba(30, 41, 59, 0.45);
+    }
+    .card-body { padding: 12px 14px; }
+    .action-now {
+      font-size: 18px;
+      font-weight: 800;
+      color: #34d399;
+      margin-bottom: 4px;
+    }
+    .action-now.silence { color: #94a3b8; }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin: 10px 0 12px;
+    }
+    .mbox {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 9px;
+      text-align: center;
+    }
+    .mbox .v { font-size: 14px; font-weight: 700; color: var(--text); }
+    .mbox .k { font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+    .prob-row { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; font-size: 11.5px; }
+    .prob-lbl { width: 72px; color: #cbd5e1; text-transform: capitalize; }
+    .prob-bar { flex: 1; height: 7px; background: #1e293b; border-radius: 99px; overflow: hidden; }
+    .prob-fill { height: 100%; background: var(--cyan); border-radius: 99px; transition: width 0.2s ease; }
+    .prob-val { width: 38px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+    .chapters-list {
+      max-height: 410px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 14px;
+    }
+    .ch-item {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--green);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+    .ch-item.quiet { border-left-color: #64748b; opacity: 0.85; }
+    .ch-item.popup-log { border-left-color: var(--amber); background: rgba(245, 158, 11, 0.08); }
+    .ch-top { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .ch-title { font-size: 13px; font-weight: 700; color: #fff; line-height: 1.35; }
+    .ch-reason { font-size: 11px; color: #94a3b8; margin-top: 3px; }
+    .empty-msg { text-align: center; color: var(--muted); font-size: 12.5px; padding: 24px 10px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>PBL6 Online Live Video Captioning</h1>
+      <span class="badge badge-green">100% From-Scratch • 0% Pretrain</span>
+      <span class="badge badge-cyan">WebSocket Live AI</span>
+    </div>
+    <div class="controls">
+      <select id="videoSelect" title="Chọn video thực tế"></select>
+      <select id="modelSelect" title="Chọn mô hình 100% From-Scratch"></select>
+      <label class="ctrl-lbl"><input id="personOverlay" type="checkbox" /> Khung người (COCO pretrained)</label>
+      <label class="ctrl-lbl">Min <input id="minSec" type="number" value="6" min="3" max="20" />s</label>
+      <label class="ctrl-lbl">Target <input id="targetSec" type="number" value="15" min="5" max="45" />s</label>
+      <label class="ctrl-lbl">Max <input id="maxSec" type="number" value="28" min="8" max="60" />s</label>
+      <button id="btnRandom" class="btn-amber">🎲 Đổi Video Ngẫu Nhiên</button>
+      <button id="btnStart" class="btn-primary">▶ Chạy Live</button>
+      <button id="btnStop" class="btn-danger">■ Dừng</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="stage-card">
+      <div class="stage-wrap">
+        <canvas id="liveCanvas" width="854" height="480"></canvas>
+
+        <div class="hud-top-left">
+          <div class="live-pill">
+            <span id="liveDot" class="dot idle"></span>
+            <span id="liveStatus">Sẵn sàng — đang chọn video ngẫu nhiên...</span>
+          </div>
+          <div class="progress-pill">
+            <div style="display:flex;justify-content:space-between;gap:10px;">
+              <span id="activeChLabel">Đang chờ cảnh đầu tiên...</span>
+              <span id="activeChSec">0.0s / ~15s</span>
+            </div>
+            <div class="pbar-bg"><div id="activeChBar" class="pbar-fill"></div></div>
+          </div>
+        </div>
+
+        <div id="toastStack" class="toast-stack"></div>
+      </div>
+
+      <div class="stage-footer">
+        <div>Video đang phát: <strong id="metaVideo">—</strong> (<span id="metaRes">—</span>)</div>
+        <div id="boxLegend">Khung vàng đánh dấu vùng chuyển động vừa quan sát được.</div>
+        <div>API: <a href="/docs" target="_blank" style="color:#38bdf8;text-decoration:none;">Swagger /docs ↗</a></div>
+      </div>
+    </section>
+
+    <aside class="side-col">
+      <div class="side-card">
+        <div class="card-hdr">
+          <span>Trạng thái AI Trực tuyến (Causal 1.5s)</span>
+          <span id="deviceBadge" style="font-size:11px;color:#38bdf8;">—</span>
+        </div>
+        <div class="card-body">
+          <div id="actionNow" class="action-now silence">Đang khởi động luồng...</div>
+          <div id="actionSub" style="font-size:12px;color:#94a3b8;">Model: online_lvc_scratch • 0% Pretrained Weights</div>
+          <details><summary>Chi tiết từng người</summary><div id="personCaptionList"></div></details>
+
+          <div class="metrics-grid">
+            <div class="mbox"><div id="mLat" class="v">—</div><div class="k">AI Latency</div></div>
+            <div class="mbox"><div id="mReg" class="v">0</div><div id="mRegLabel" class="k">Vùng chuyển động</div></div>
+            <div class="mbox"><div id="mConf" class="v">—</div><div id="mConfLabel" class="k">Độ tin cậy</div></div>
+          </div>
+
+          <div id="probBars"></div>
+        </div>
+      </div>
+
+      <div class="side-card" style="flex:1;">
+        <div class="card-hdr">
+          <span>Timeline Popup Cảnh & Tóm tắt Tiêu đề (~15s)</span>
+          <span id="chCountBadge" class="badge badge-cyan">0 chương</span>
+        </div>
+        <div id="chaptersList" class="chapters-list">
+          <div class="empty-msg">Khi phát hiện cảnh mới, Popup sẽ bật ngay và sau ~15s linh động (6s–28s) thẻ tiêu đề tóm tắt sẽ xuất hiện tại đây.</div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const canvas = document.getElementById("liveCanvas");
+    const ctx = canvas.getContext("2d");
+    const videoSelect = document.getElementById("videoSelect");
+    const modelSelect = document.getElementById("modelSelect");
+    const personOverlay = document.getElementById("personOverlay");
+    const toastStack = document.getElementById("toastStack");
+    const chaptersList = document.getElementById("chaptersList");
+
+    let ws = null;
+    let videos = [];
+    let latestOverlay = null;
+    let chapterCounter = 0;
+
+    function fmtTime(sec) {
+      const s = Math.max(0, Math.round(sec || 0));
+      return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+    }
+
+    function showToast(kind, tag, title, sub, ttlMs = 6500) {
+      const el = document.createElement("div");
+      el.className = "toast " + (kind === "summary" ? "popup-summary" : "popup-scene");
+      el.innerHTML = `<div class="toast-tag">${tag}</div><div class="toast-title">${title}</div><div class="toast-sub">${sub}</div>`;
+      toastStack.prepend(el);
+      while (toastStack.children.length > 2) toastStack.lastChild.remove();
+      setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity 0.4s"; setTimeout(() => el.remove(), 420); }, ttlMs);
+    }
+
+    function addTimelineCard(kind, topLeft, topRight, title, reason, isQuiet = false) {
+      const empty = chaptersList.querySelector(".empty-msg");
+      if (empty) empty.remove();
+      const card = document.createElement("div");
+      card.className = "ch-item " + (kind === "popup" ? "popup-log" : (isQuiet ? "quiet" : ""));
+      card.innerHTML = `<div class="ch-top"><span>${topLeft}</span><span>${topRight}</span></div><div class="ch-title">${title}</div><div class="ch-reason">${reason}</div>`;
+      chaptersList.prepend(card);
+    }
+
+    function drawOverlay(img, overlay, persons) {
+      if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      if (Array.isArray(persons)) {
+        ctx.strokeStyle = "#34d399";
+        ctx.lineWidth = 2;
+        for (const person of persons) {
+          ctx.setLineDash(person.occluded ? [5, 4] : []);
+          const [x0, y0, x1, y1] = person.box;
+          ctx.strokeRect(x0 * canvas.width, y0 * canvas.height,
+            (x1 - x0) * canvas.width, (y1 - y0) * canvas.height);
+          const tag = `P${person.person_id}`;
+          ctx.font = "bold 13px Segoe UI, sans-serif";
+          const tw = ctx.measureText(tag).width + 12;
+          const tx = x0 * canvas.width;
+          const ty = Math.max(18, y0 * canvas.height);
+          ctx.fillStyle = "rgba(5, 120, 85, 0.92)";
+          ctx.fillRect(tx, ty - 18, tw, 19);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(tag, tx + 6, ty - 4);
+        }
+        ctx.setLineDash([]);
+        return;
+      }
+      if (!overlay) return;
+
+      const W = canvas.width, H = canvas.height;
+      // 1. Motion-ROI dashed cyan box
+      const isRun020 = overlay.model_key === "online_lvc_chapter_scratch";
+      const roi = overlay.motion_roi_box;
+      if (!isRun020 && roi && roi.length === 4 && !overlay.is_silence) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(34, 211, 238, 0.85)";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([7, 5]);
+        ctx.strokeRect(roi[0]*W, roi[1]*H, (roi[2]-roi[0])*W, (roi[3]-roi[1])*H);
+        ctx.fillStyle = "rgba(6, 182, 212, 0.85)";
+        ctx.font = "bold 12px Segoe UI, sans-serif";
+        ctx.fillText("Motion-ROI", roi[0]*W + 4, Math.max(16, roi[1]*H - 5));
+        ctx.restore();
+      }
+
+      // 2. Zero-Pretrain Tracked Motion-Blob Boxes
+      const mp = overlay.multi_region;
+      if (mp && mp.enabled) {
+        for (const tr of (mp.tracks || [])) {
+          const b = tr.box;
+          if (tr.observed === false || b[2] <= b[0] || b[3] <= b[1]) continue;
+          ctx.save();
+          ctx.strokeStyle = "#facc15";
+          ctx.lineWidth = 2;
+          ctx.strokeRect(b[0]*W, b[1]*H, (b[2]-b[0])*W, (b[3]-b[1])*H);
+          ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
+          ctx.fillRect(b[0]*W, Math.max(0, b[1]*H - 20), 68, 19);
+          ctx.fillStyle = "#fde047";
+          ctx.font = "bold 12px Segoe UI, sans-serif";
+          ctx.fillText(`Vùng #${tr.track_id}`, b[0]*W + 5, Math.max(13, b[1]*H - 6));
+          ctx.restore();
+        }
+        // 3. Interaction Cluster Union Boxes
+        for (const cl of (isRun020 ? [] : mp.clusters || [])) {
+          const b = cl.raw_box;
+          ctx.save();
+          ctx.strokeStyle = cl.is_interaction ? "#34d399" : "#38bdf8";
+          ctx.lineWidth = 3;
+          ctx.strokeRect(b[0]*W, b[1]*H, (b[2]-b[0])*W, (b[3]-b[1])*H);
+          const tag = `G${cl.cluster_id}${cl.is_interaction ? " • Tương tác" : ""}: ${cl.action}`;
+          ctx.font = "bold 13px Segoe UI, sans-serif";
+          const tw = ctx.measureText(tag).width + 12;
+          const ty = Math.min(H - 6, b[3]*H + 18);
+          ctx.fillStyle = cl.is_interaction ? "rgba(5, 150, 105, 0.9)" : "rgba(2, 132, 199, 0.9)";
+          ctx.fillRect(b[0]*W, ty - 16, tw, 20);
+          ctx.fillStyle = "#fff";
+          ctx.fillText(tag, b[0]*W + 6, ty - 2);
+          ctx.restore();
+        }
+      }
+    }
+
+    function renderTelemetry(step, activeCh) {
+      const isRun020 = step.model_key === "online_lvc_chapter_scratch";
+      const observedCount = (step.multi_region?.tracks || []).filter(track => track.observed !== false).length;
+      if (!personOverlay.checked) {
+        const actEl = document.getElementById("actionNow");
+        actEl.textContent = isRun020
+          ? (observedCount ? `${observedCount} vùng chuyển động` : "Chưa ghi nhận vùng chuyển động")
+          : step.action_vi || step.action;
+        const noActivity = isRun020 ? observedCount === 0 : step.is_silence;
+        actEl.className = "action-now" + (noActivity ? " silence" : "");
+        document.getElementById("actionSub").textContent =
+          isRun020 ? `Caption dự đoán · ${step.caption}`
+            : `Model: ${step.model_key} • Nhãn gốc: ${step.action}${step.motion_silence_override ? " (Motion Guard)" : ""}`;
+        document.getElementById("mReg").textContent = observedCount;
+        document.getElementById("mRegLabel").textContent = "Vùng chuyển động";
+      }
+      document.getElementById("mLat").textContent = `${step.latency_ms} ms`;
+      document.getElementById("mConfLabel").textContent = isRun020 ? "Điểm hoạt động (AI)" : "Độ tin cậy";
+      const score = isRun020 ? step.active_prob : step.confidence;
+      document.getElementById("mConf").textContent = `${Math.round((score || 0) * 100)}%`;
+
+      const probs = isRun020 ? [] : step.closed_probs || [];
+      document.getElementById("probBars").innerHTML = probs.map(p => `
+        <div class="prob-row">
+          <span class="prob-lbl">${p.label}</span>
+          <div class="prob-bar"><div class="prob-fill" style="width:${Math.round(p.prob*100)}%"></div></div>
+          <span class="prob-val">${Math.round(p.prob*100)}%</span>
+        </div>
+      `).join("");
+
+      if (activeCh) {
+        const pct = Math.min(100, Math.round((activeCh.elapsed_sec / Math.max(1, activeCh.target_sec)) * 100));
+        document.getElementById("activeChLabel").textContent =
+          `Cảnh #${activeCh.chapter_id} (${activeCh.is_quiet ? "Nền tĩnh" : "Đang hoạt động"})`;
+        document.getElementById("activeChSec").textContent =
+          `${activeCh.elapsed_sec.toFixed(1)}s / ~${activeCh.target_sec}s (max ${activeCh.max_sec}s)`;
+        document.getElementById("activeChBar").style.width = `${pct}%`;
+      }
+    }
+
+    function renderPersonCaptions(persons, groupCaption) {
+      const actEl = document.getElementById("actionNow");
+      actEl.textContent = persons.length ? `${persons.length} người được phát hiện` : "Chưa phát hiện rõ người";
+      actEl.className = "action-now" + (persons.length ? "" : " silence");
+      document.getElementById("actionSub").textContent = `Caption tổng hợp · ${groupCaption}`;
+      document.getElementById("mReg").textContent = persons.length;
+      document.getElementById("mRegLabel").textContent = "Người";
+      const list = document.getElementById("personCaptionList");
+      list.replaceChildren(...persons.map(person => {
+        const row = document.createElement("div");
+        row.textContent = `P${person.person_id} · ${person.caption || "đang phân tích hành động…"}`;
+        return row;
+      }));
+    }
+
+    function stopStream() {
+      if (ws) {
+        try { ws.close(); } catch (_) {}
+        ws = null;
+      }
+      document.getElementById("liveDot").className = "dot idle";
+      document.getElementById("liveStatus").textContent = "Đã dừng phát";
+    }
+
+    function startStream(videoId = "random") {
+      stopStream();
+      latestOverlay = null;
+      chapterCounter = 0;
+      document.getElementById("chCountBadge").textContent = "0 chương";
+      chaptersList.innerHTML = '<div class="empty-msg">Đang phân tích luồng video trực tiếp...</div>';
+      toastStack.innerHTML = "";
+      document.getElementById("personCaptionList").replaceChildren();
+
+      const model = modelSelect.value;
+      const minS = document.getElementById("minSec").value || 6;
+      const tgtS = document.getElementById("targetSec").value || 15;
+      const maxS = document.getElementById("maxSec").value || 28;
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const url = `${proto}://${location.host}/ws/v1/demo-live?video_id=${encodeURIComponent(videoId)}&model_key=${encodeURIComponent(model)}&min_sec=${minS}&target_sec=${tgtS}&max_sec=${maxS}&person_overlay=${personOverlay.checked}`;
+      document.getElementById("boxLegend").textContent = personOverlay.checked
+        ? "Khung xanh đánh dấu người do detector COCO dự đoán trên frame đang phát."
+        : "Khung vàng đánh dấu vùng chuyển động vừa quan sát được.";
+
+      const stream = new WebSocket(url);
+      ws = stream;
+      const isRun020 = model === "online_lvc_chapter_scratch";
+      let lastDrawnTime = -Infinity;
+      document.getElementById("liveDot").className = "dot";
+      document.getElementById("liveStatus").textContent = "Đang kết nối luồng AI trực tuyến...";
+
+      stream.onmessage = (evt) => {
+        if (ws !== stream) return;
+        const msg = JSON.parse(evt.data);
+        if (msg.type === "meta") {
+          document.getElementById("metaVideo").textContent = msg.video_name;
+          document.getElementById("metaRes").textContent = `${msg.resolution} • ${msg.fps} FPS • ~${msg.duration_sec}s`;
+          if (msg.video_id) videoSelect.value = msg.video_id;
+        } else if (msg.type === "frame") {
+          document.getElementById("liveStatus").textContent =
+            `LIVE • ${fmtTime(msg.t_sec)} / ${fmtTime(msg.duration_sec)} • ${msg.video_name}`;
+          const age = msg.t_sec - (latestOverlay?.t_sec ?? Infinity);
+          const overlay = age >= 0 && age <= 0.25 ? latestOverlay : null;
+          const img = new Image();
+          img.onload = () => {
+            if (ws !== stream || msg.t_sec < lastDrawnTime) return;
+            lastDrawnTime = msg.t_sec;
+            drawOverlay(img, overlay, msg.persons);
+          };
+          img.src = "data:image/jpeg;base64," + msg.image_b64;
+          if (personOverlay.checked && Array.isArray(msg.persons)) {
+            renderPersonCaptions(msg.persons, fmtTime(msg.group_start_sec ?? 0) + "–" + fmtTime(msg.t_sec) + " · " + msg.group_caption);
+          }
+        } else if (msg.type === "micro_update") {
+          latestOverlay = msg.data;
+          renderTelemetry(msg.data, msg.active_chapter);
+        } else if (msg.type === "scene_popup") {
+          const p = msg.data;
+          const headline = isRun020
+            ? (p.is_quiet ? "Cảnh tĩnh" : `Cảnh mới · ${p.active_regions} vùng chuyển động`)
+            : p.headline_vi;
+          showToast(
+            "scene",
+            `🔔 POPUP CẢNH MỚI • ${p.time_label}`,
+            headline,
+            isRun020 ? "Đang tổng hợp bối cảnh" : `Nhãn khởi đầu: ${p.initial_action}`,
+            5500
+          );
+          addTimelineCard("popup", `🔔 Popup Cảnh #${p.chapter_id}`, p.time_label, headline, `Bắt đầu ghi nhận bối cảnh (chờ tóm tắt linh động ~${tgtS}s)`);
+        } else if (msg.type === "chapter_summary") {
+          const c = msg.data;
+          const title = isRun020 ? (c.is_quiet ? "Đoạn tĩnh" : "Đoạn có chuyển động") : c.title_vi;
+          const summary = c.summary_source === "detected_people_aggregation"
+            ? `Tóm tắt tổng hợp · ${c.summary_en}`
+            : (isRun020 && !c.is_quiet ? `Tóm tắt dự đoán · ${c.summary_en}` : c.summary_en);
+          chapterCounter += 1;
+          document.getElementById("chCountBadge").textContent = `${chapterCounter} chương`;
+          showToast(
+            "summary",
+            `✅ TÓM TẮT ĐOẠN #${c.chapter_id} • ${c.time_range} (${c.duration_sec}s)`,
+            title,
+            `${summary} — [${c.close_reason}]`,
+            8000
+          );
+          addTimelineCard("summary", `✅ Chương #${c.chapter_id} (${c.duration_sec}s)`, c.time_range, title, `${summary} • ${c.close_reason}`, c.is_quiet);
+        } else if (msg.type === "error") {
+          document.getElementById("liveStatus").textContent = msg.message;
+        } else if (msg.type === "done") {
+          document.getElementById("liveDot").className = "dot idle";
+          document.getElementById("liveStatus").textContent = `Hoàn tất video (${msg.total_chapters} chương) — bấm "Đổi Video Ngẫu Nhiên" để xem tiếp!`;
+        }
+      };
+      stream.onclose = () => {
+        if (ws !== stream) return;
+        document.getElementById("liveDot").className = "dot idle";
+      };
+    }
+
+    async function init() {
+      const [hRes, vRes, mRes] = await Promise.all([
+        fetch("/health"), fetch("/api/v1/demo/videos"), fetch("/api/v1/models")
+      ]);
+      const h = await hRes.json();
+      document.getElementById("deviceBadge").textContent =
+        h.device === "cuda" ? `GPU: ${h.gpu_name}` : "CPU Mode";
+
+      const vData = await vRes.json();
+      videos = vData.videos || [];
+      videoSelect.replaceChildren(...videos.map(v => new Option(`${v.name} (${v.size_mb} MB)`, v.id)));
+
+      const { models } = await mRes.json();
+      modelSelect.replaceChildren(...models.map(model => new Option(model.title || model.key, model.key)));
+      if (models.some(model => model.key === h.default_model)) modelSelect.value = h.default_model;
+
+      document.getElementById("btnRandom").onclick = () => startStream("random");
+      document.getElementById("btnStart").onclick = () => startStream(videoSelect.value || "random");
+      document.getElementById("btnStop").onclick = stopStream;
+      videoSelect.onchange = () => startStream(videoSelect.value);
+      modelSelect.onchange = () => startStream(videoSelect.value || "random");
+      personOverlay.onchange = () => startStream(videoSelect.value || "random");
+
+      const params = new URLSearchParams(location.search);
+      personOverlay.checked = params.get("overlay") === "person";
+      const videoId = params.get("video_id");
+      startStream(videos.some(video => video.id === videoId) ? videoId : "random");
+    }
+    init();
+  </script>
+</body>
+</html>

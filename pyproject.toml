@@ -9,6 +9,8 @@ dependencies = [
   "pydantic>=2.8.0",
   "pydantic-settings>=2.4.0",
   "python-multipart>=0.0.9",
+  "openai>=2.0.0",
+  "Pillow==11.3.0",
 ]
 
 [project.optional-dependencies]
@@ -26,11 +28,19 @@ real = [
   "safetensors==0.8.0",
   "numpy==2.2.6",
   "opencv-python-headless==4.11.0.86",
-  "Pillow==11.3.0",
+  "scipy>=1.13.1,<2",
+]
+person = [
+  "onnxruntime>=1.20,<2",
+  "trackers==2.6.1",
+  "supervision==0.31.3",
+  "pydeprecate==0.9.0",
+  "scipy>=1.13.1,<2",
 ]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]
@@ -41,4 +51,4 @@ target-version = "py311"
 ignore = ["B008"]
 
 [tool.setuptools.packages.find]
-include = ["app*", "PBL6_Full075_Test_077*"]
+include = ["app*", "PBL6_Full075_Test_077*", "PBL6_AI*"]

@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "distribution": "Copy checkpoints from the project owner into the listed paths; no public download URL is configured.",
+  "assets": {
+    "full075": {
+      "manifest_path": "PBL6_Full075_Test_077/model075/full-manifest.json",
+      "manifest_sha256": "4b5fe8e942df85e044dba0fc4255dd9c2db627fe828f1a0d534e1e5cf951020d",
+      "weight_path": "PBL6_Full075_Test_077/model075/model.safetensors",
+      "weight_sha256": "3e77f8dec8b0b51a13799fb5d20ec48f977b2ed24ddc995bbf02dba95fb96e10"
+    },
+    "scratch110k": {
+      "weight_path": "models/scratch110k/cap_110k_best.pt",
+      "weight_sha256": "9e7250e3c9040c53097d2bf3f6b8b1d63f153ff7844787a81b5daf251a0e9d04",
+      "vocab_path": "models/scratch110k/vocab_40k.json",
+      "vocab_sha256": "beaa43d903d86f6ed6aeb9a719981db0971218aa1f7334fadf9de28062035399"
+    },
+    "pbl6": {
+      "manifest_path": "PBL6_AI/pbl6_ai_package/weights/MANIFEST.json",
+      "weights_dir": "PBL6_AI/pbl6_ai_package/weights"
+    }
+  }
+}

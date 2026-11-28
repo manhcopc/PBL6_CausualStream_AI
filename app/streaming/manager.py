@@ -2,6 +2,7 @@ import asyncio
 import base64
 import binascii
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from time import perf_counter
@@ -9,9 +10,31 @@ from uuid import NAMESPACE_URL, uuid5
 
 from app.core.config import Settings
 from app.core.errors import ServiceError
-from app.inference.providers import InferenceProvider, RealInferenceProvider
+from app.inference.providers import (
+    InferenceProvider,
+    OpenAIInferenceProvider,
+    PBL6InferenceProvider,
+    RealInferenceProvider,
+    Scratch110kInferenceProvider,
+)
 from app.preprocessing.validation import validate_image_bytes
-from app.schemas.streaming import CaptionMessage, FrameMessage, NoEventMessage, StreamConfig
+from app.schemas.streaming import (
+    AnalysisEventMessage,
+    CaptionMessage,
+    DetectedPerson,
+    FlushMessage,
+    FrameMessage,
+    NoEventMessage,
+    ObservationMessage,
+    SegmentBatchMessage,
+    StreamConfig,
+)
+from app.streaming.motion_window import (
+    BATCH_DURATION_MS,
+    SEGMENT_DURATION_MS,
+    MotionWindow,
+    Snapshot,
+)
 
 
 @dataclass(frozen=True)
@@ -50,13 +73,19 @@ class StreamingState:
     last_frame_index: int = -1
     last_timestamp_ms: int = -1
     last_frame_digest: str | None = None
-    last_response: CaptionMessage | NoEventMessage | None = None
+    last_response: CaptionMessage | SegmentBatchMessage | NoEventMessage | ObservationMessage | None = None
+    last_analysis_events: list[AnalysisEventMessage] = field(default_factory=list)
     next_event_index: int = 0
     frames_received: int = 0
     caption_history: list[str] = field(default_factory=list)
     first_frame_ms: int | None = None
     last_inference_ms: int | None = None
-    frames: deque[tuple[int, bytes]] = field(default_factory=lambda: deque(maxlen=16))
+    frames: deque[tuple[int, bytes]] = field(default_factory=lambda: deque(maxlen=96))
+    person_frames: deque[tuple[int, bytes, list[DetectedPerson]]] = field(
+        default_factory=lambda: deque(maxlen=96)
+    )
+    person_last_caption_ms: dict[tuple[str, int], int] = field(default_factory=dict)
+    motion_window: MotionWindow = field(default_factory=MotionWindow)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -73,30 +102,79 @@ class StreamingManager:
         )
         self._states: dict[str, StreamingState] = {}
         self._global_lock = asyncio.Lock()
+        self._process_lock = asyncio.Lock()
+        self._inference_lock = asyncio.Lock()
+        self.person_detector = None
+        if settings.person_detector_path:
+            from app.streaming.person_detector import PersonDetector
+
+            self.person_detector = PersonDetector(settings.person_detector_path)
 
     async def process_frame(
-        self, message: FrameMessage
-    ) -> CaptionMessage | NoEventMessage:
+        self, message: FrameMessage | FlushMessage,
+        on_observation: Callable[[ObservationMessage], Awaitable[None]] | None = None,
+        on_analysis_event: Callable[[AnalysisEventMessage], Awaitable[None]] | None = None,
+    ) -> CaptionMessage | SegmentBatchMessage | NoEventMessage | ObservationMessage:
+        async with self._process_lock:
+            return await self._process_frame_inner(message, on_observation, on_analysis_event)
+
+    async def _process_frame_inner(
+        self, message: FrameMessage | FlushMessage,
+        on_observation: Callable[[ObservationMessage], Awaitable[None]] | None = None,
+        on_analysis_event: Callable[[AnalysisEventMessage], Awaitable[None]] | None = None,
+    ) -> CaptionMessage | SegmentBatchMessage | NoEventMessage | ObservationMessage:
         state = await self._get_or_create(message.stream_id)
         async with state.lock:
-            digest = sha256(message.image_b64.encode()).hexdigest()
+            digest = (
+                sha256(message.image_b64.encode()).hexdigest()
+                if isinstance(message, FrameMessage)
+                else "flush"
+            )
             if (
                 message.frame_index == state.last_frame_index
                 and message.timestamp_ms == state.last_timestamp_ms
                 and digest == state.last_frame_digest
                 and state.last_response is not None
             ):
+                if on_analysis_event is not None:
+                    for event in state.last_analysis_events:
+                        await on_analysis_event(event)
                 return state.last_response
             if message.frame_index <= state.last_frame_index:
                 raise ServiceError(
                     "FRAME_OUT_OF_ORDER", "Frame index must increase within a stream.", 409
                 )
-            if message.timestamp_ms <= state.last_timestamp_ms:
+            if message.timestamp_ms < state.last_timestamp_ms or (
+                isinstance(message, FrameMessage) and message.timestamp_ms == state.last_timestamp_ms
+            ):
                 raise ServiceError(
                     "TIMESTAMP_OUT_OF_ORDER",
                     "Frame timestamp must increase within a stream.",
                     409,
                 )
+            if isinstance(message, FlushMessage):
+                if isinstance(self.provider, PBL6InferenceProvider):
+                    async with self._inference_lock:
+                        result = await asyncio.to_thread(self.provider.flush, message.stream_id, message.timestamp_ms)
+                    events = []
+                    if result.get("chapter_summary"):
+                        event = self._pbl6_event(state, message, "chapter_summary", result["chapter_summary"])
+                        events.append(event)
+                    response = self._no_event(message)
+                    self._record_processed_frame(state, message, digest, response)
+                    state.last_analysis_events = events
+                    if on_analysis_event is not None:
+                        for event in events:
+                            await on_analysis_event(event)
+                    return response
+                response = (
+                    await self._process_motion_window(state, message)
+                    if isinstance(self.provider, OpenAIInferenceProvider)
+                    else self._no_event(message)
+                )
+                self._record_processed_frame(state, message, digest, response)
+                return response
+
             if (
                 not isinstance(self.provider, RealInferenceProvider)
                 and self.config.mock_fail_after_frames is not None
@@ -110,12 +188,62 @@ class StreamingManager:
 
             frame = self._decode_frame(message.image_b64)
             validate_image_bytes(frame, self.settings.max_frame_size_mb)
+            if isinstance(self.provider, PBL6InferenceProvider):
+                async with self._inference_lock:
+                    try:
+                        result = await asyncio.to_thread(
+                            self.provider.push_frame, message.stream_id, frame, message.timestamp_ms
+                        )
+                    except Exception as exc:
+                        raise ServiceError("INFERENCE_FAILED", f"PBL6 inference failed: {exc}", 503) from exc
+                events = []
+                if result.get("inferred"):
+                    for event_type in ("micro_step", "scene_popup", "chapter_summary"):
+                        payload = result.get(event_type)
+                        if payload is not None:
+                            event = self._pbl6_event(state, message, event_type, payload)
+                            events.append(event)
+                response = self._no_event(message)
+                self._record_processed_frame(state, message, digest, response)
+                state.last_analysis_events = events
+                if on_analysis_event is not None:
+                    for event in events:
+                        await on_analysis_event(event)
+                return response
             started = perf_counter()
             if not isinstance(self.provider, RealInferenceProvider) and self.config.mock_latency_ms:
                 await asyncio.sleep(self.config.mock_latency_ms / 1_000)
 
             if isinstance(self.provider, RealInferenceProvider):
-                response = await self._process_real_frame(state, message, frame)
+                if self.person_detector is not None:
+                    persons = await asyncio.to_thread(
+                        self.person_detector.detect, message.stream_id, frame, message.timestamp_ms
+                    )
+                    response = ObservationMessage(
+                        stream_id=message.stream_id,
+                        frame_index=message.frame_index,
+                        timestamp_ms=message.timestamp_ms,
+                        persons=persons,
+                        number_of_persons_detected=len(persons),
+                    )
+                    if on_observation is not None:
+                        await on_observation(response)
+                    caption_result = (
+                        await self._process_motion_window(state, message, frame)
+                        if isinstance(self.provider, OpenAIInferenceProvider)
+                        else await self._process_person_frame(state, message, frame, persons)
+                    )
+                    if on_observation is not None or isinstance(caption_result, SegmentBatchMessage):
+                        self._record_processed_frame(state, message, digest, caption_result)
+                        return caption_result
+                    response.caption = caption_result if isinstance(caption_result, CaptionMessage) else None
+                    self._record_processed_frame(state, message, digest, response)
+                    return response
+                response = (
+                    await self._process_motion_window(state, message, frame)
+                    if isinstance(self.provider, OpenAIInferenceProvider)
+                    else await self._process_real_frame(state, message, frame)
+                )
                 self._record_processed_frame(state, message, digest, response)
                 return response
 
@@ -155,7 +283,7 @@ class StreamingManager:
                 start_ms=event.start_ms,
                 end_ms=event.end_ms,
                 caption=caption,
-                model_id=self.settings.model_version,
+                model_id=self.provider.model_info().model_version,
                 inference_ms=inference_ms,
                 processing_delay_ms=float(self.config.mock_latency_ms),
                 is_mock=True,
@@ -163,18 +291,125 @@ class StreamingManager:
             self._record_processed_frame(state, message, digest, response)
             return response
 
+    async def wait_for_inference(self) -> None:
+        async with self._process_lock:
+            return
+
+    async def finalize(self, stream_id: str) -> list[AnalysisEventMessage]:
+        state = self._states.get(stream_id)
+        if (not isinstance(self.provider, PBL6InferenceProvider) or state is None
+            or state.last_frame_index < 0 or state.last_frame_digest == "flush"):
+            return []
+        events: list[AnalysisEventMessage] = []
+
+        async def collect(event: AnalysisEventMessage) -> None:
+            events.append(event)
+
+        await self.process_frame(FlushMessage(
+            type="flush", stream_id=stream_id, frame_index=state.last_frame_index + 1,
+            timestamp_ms=state.last_timestamp_ms,
+        ), on_analysis_event=collect)
+        return events
+
+    def _pbl6_event(
+        self, state: StreamingState, message: FrameMessage | FlushMessage,
+        event_type: str, payload: dict,
+    ) -> AnalysisEventMessage:
+        from fastapi.encoders import jsonable_encoder
+
+        data = jsonable_encoder(payload)
+        end_ms = min(message.timestamp_ms, round(float(
+            data.get("end_sec", data.get("t_sec", message.timestamp_ms / 1000))
+        ) * 1000))
+        start_ms = min(end_ms, max(0, round(float(
+            data.get("start_sec", data.get("step_start_sec", end_ms / 1000))
+        ) * 1000)))
+        caption = (data.get("caption") or data.get("headline_vi") or
+                   data.get("title_vi") or data.get("summary_en"))
+        event_index = state.next_event_index
+        state.next_event_index += 1
+        return AnalysisEventMessage(
+            stream_id=message.stream_id, frame_index=message.frame_index,
+            timestamp_ms=message.timestamp_ms,
+            event_id=str(uuid5(NAMESPACE_URL, f"causalstream:pbl6:{message.stream_id}:{event_index}")),
+            event_type=event_type, model_id=self.provider.model_info().model_version,
+            start_ms=start_ms, end_ms=end_ms, caption=caption, payload=data,
+        )
+
     @staticmethod
     def _record_processed_frame(
         state: StreamingState,
-        message: FrameMessage,
+        message: FrameMessage | FlushMessage,
         digest: str,
-        response: CaptionMessage | NoEventMessage,
+        response: CaptionMessage | SegmentBatchMessage | NoEventMessage | ObservationMessage,
     ) -> None:
         state.last_frame_index = message.frame_index
         state.last_timestamp_ms = message.timestamp_ms
         state.last_frame_digest = digest
         state.last_response = response
+        state.last_analysis_events = []
         state.frames_received += 1
+
+    async def _process_motion_window(
+        self, state: StreamingState, message: FrameMessage | FlushMessage, frame: bytes | None = None,
+    ) -> SegmentBatchMessage | NoEventMessage:
+        provider = self.provider
+        assert isinstance(provider, OpenAIInferenceProvider)
+        window = state.motion_window
+        if frame is None:
+            next_window, completed = MotionWindow(), window if window.has_motion else None
+        else:
+            next_window, completed = await asyncio.to_thread(window.add, message.timestamp_ms, frame)
+
+        if completed is None:
+            state.motion_window = next_window
+            return self._no_event(message)
+
+        end_ms = min(completed.start_ms + BATCH_DURATION_MS, message.timestamp_ms)
+        candidates: dict[int, list[Snapshot]] = {}
+        for start_ms in range(completed.start_ms, end_ms, SEGMENT_DURATION_MS):
+            segment_end = min(end_ms, start_ms + SEGMENT_DURATION_MS)
+            samples = [
+                sample for sample in completed.samples if start_ms <= sample[0] < segment_end
+            ]
+            # Require two distinct observations that cover a meaningful portion of the interval.
+            if len(samples) < 2 or samples[-1][0] - samples[0][0] < (segment_end - start_ms) / 2:
+                continue
+            count = min(4, len(samples))
+            candidates[start_ms] = [
+                samples[round(i * (len(samples) - 1) / (count - 1))] for i in range(count)
+            ]
+
+        captions, inference_ms = await provider.summarize_segments(candidates) if candidates else ({}, None)
+        segments = []
+        for start_ms in range(completed.start_ms, end_ms, SEGMENT_DURATION_MS):
+            caption = captions.get(start_ms)
+            segment_status = "event" if caption else "no_event" if start_ms in candidates else "insufficient_evidence"
+            segments.append(CaptionMessage(
+                stream_id=message.stream_id,
+                event_id=str(uuid5(NAMESPACE_URL, f"causalstream:segment:{message.stream_id}:{start_ms}")),
+                start_ms=start_ms,
+                end_ms=min(end_ms, start_ms + SEGMENT_DURATION_MS),
+                caption=caption,
+                segment_status=segment_status,
+                model_id=provider.model_info().model_version,
+                inference_ms=inference_ms if start_ms in candidates else None,
+                processing_delay_ms=0,
+            ))
+            if caption:
+                state.caption_history.append(caption)
+
+        state.caption_history[:] = (
+            state.caption_history[-self.config.memory_k:] if self.config.memory_k else []
+        )
+        state.motion_window = next_window
+        if not segments:
+            return self._no_event(message)
+
+        return SegmentBatchMessage(
+            stream_id=message.stream_id, frame_index=message.frame_index,
+            timestamp_ms=message.timestamp_ms, segments=segments,
+        )
 
     async def _process_real_frame(
         self, state: StreamingState, message: FrameMessage, frame: bytes
@@ -182,28 +417,25 @@ class StreamingManager:
         if state.first_frame_ms is None:
             state.first_frame_ms = message.timestamp_ms
         state.frames.append((message.timestamp_ms, frame))
+        sample_count, window_ms, interval_ms = self._temporal_profile()
         due_at = (
-            state.first_frame_ms + 1_500
+            state.first_frame_ms + window_ms
             if state.last_inference_ms is None
-            else state.last_inference_ms + 3_000
+            else state.last_inference_ms + interval_ms
         )
         if message.timestamp_ms < due_at:
             return self._no_event(message)
-
-        selected: list[tuple[int, bytes]] = []
-        for offset in (1_500, 1_000, 500, 0):
-            target = message.timestamp_ms - offset
-            candidates = [item for item in state.frames if item[0] <= target]
-            if not candidates or target - candidates[-1][0] > 350:
-                return self._no_event(message)
-            selected.append(candidates[-1])
-        if len({timestamp for timestamp, _ in selected}) != 4:
+        selected = self._select_temporal_samples(
+            list(state.frames), message.timestamp_ms, sample_count, window_ms
+        )
+        if selected is None:
             return self._no_event(message)
 
-        caption, inference_ms = await self.provider.caption(
-            [payload for _, payload in selected],
-            [timestamp for timestamp, _ in selected],
-        )
+        async with self._inference_lock:
+            caption, inference_ms = await self.provider.caption(
+                [payload for _, payload in selected],
+                [timestamp for timestamp, _ in selected],
+            )
         state.last_inference_ms = message.timestamp_ms
         if not caption:
             return self._no_event(message)
@@ -217,14 +449,106 @@ class StreamingManager:
             start_ms=selected[0][0],
             end_ms=selected[-1][0],
             caption=caption,
-            model_id=self.settings.model_version,
+            model_id=self.provider.model_info().model_version,
             inference_ms=inference_ms,
             processing_delay_ms=0,
             is_mock=False,
         )
 
+    async def _process_person_frame(
+        self, state: StreamingState, message: FrameMessage, frame: bytes,
+        persons: list[DetectedPerson],
+    ) -> CaptionMessage | NoEventMessage:
+        if state.first_frame_ms is None:
+            state.first_frame_ms = message.timestamp_ms
+        state.person_frames.append((message.timestamp_ms, frame, persons))
+        sample_count, window_ms, interval_ms = self._temporal_profile()
+        due_at = (
+            state.first_frame_ms + window_ms
+            if state.last_inference_ms is None
+            else state.last_inference_ms + interval_ms
+        )
+        if message.timestamp_ms < due_at:
+            return self._no_event(message)
+        selected = self._select_temporal_samples(
+            list(state.person_frames), message.timestamp_ms, sample_count, window_ms
+        )
+        if selected is None:
+            return self._no_event(message)
+
+        def keys(item):
+            return {(person.track_id, person.generation) for person in item[2]}
+
+        eligible = set.intersection(*(keys(item) for item in selected))
+        if not eligible:
+            return self._no_event(message)
+        subject = min(eligible, key=lambda key: (state.person_last_caption_ms.get(key, -1), key))
+        boxes = [
+            next(person.bbox for person in item[2] if (person.track_id, person.generation) == subject)
+            for item in selected
+        ]
+        peers = [
+            [person.bbox for person in item[2] if (person.track_id, person.generation) != subject]
+            for item in selected
+        ]
+        async with self._inference_lock:
+            caption, inference_ms = await self.provider.caption_person(
+                [payload for _, payload, _ in selected],
+                [timestamp for timestamp, _, _ in selected],
+                boxes,
+                peers,
+            )
+        state.last_inference_ms = message.timestamp_ms
+        state.person_last_caption_ms[subject] = message.timestamp_ms
+        caption = caption.strip()
+        if not caption or caption.upper().rstrip(".") == "UNKNOWN":
+            return NoEventMessage(
+                stream_id=message.stream_id, frame_index=message.frame_index,
+                timestamp_ms=message.timestamp_ms, subject_track_id=subject[0],
+                subject_generation=subject[1], caption_status="unknown",
+            )
+        event_index = state.next_event_index
+        state.next_event_index += 1
+        state.caption_history.append(caption)
+        state.caption_history[:] = state.caption_history[-self.config.memory_k:] if self.config.memory_k else []
+        return CaptionMessage(
+            stream_id=message.stream_id,
+            event_id=str(uuid5(NAMESPACE_URL, f"causalstream:stream:{message.stream_id}:event:{event_index}")),
+            start_ms=selected[0][0], end_ms=selected[-1][0], caption=caption,
+            model_id=self.provider.model_info().model_version, inference_ms=inference_ms,
+            processing_delay_ms=0, is_mock=False,
+            subject_track_id=subject[0], subject_generation=subject[1],
+        )
+
+    def _temporal_profile(self) -> tuple[int, int, int]:
+        if isinstance(self.provider, Scratch110kInferenceProvider):
+            return (
+                self.provider.sample_count,
+                self.settings.scratch110k_window_ms,
+                self.settings.scratch110k_interval_ms,
+            )
+        return 4, 1_500, 3_000
+
     @staticmethod
-    def _no_event(message: FrameMessage) -> NoEventMessage:
+    def _select_temporal_samples(
+        items: list[tuple], end_ms: int, count: int, window_ms: int,
+    ) -> list[tuple] | None:
+        if len(items) < count:
+            return None
+        targets = [
+            end_ms - window_ms + round(index * window_ms / (count - 1))
+            for index in range(count)
+        ]
+        tolerance = max(200, round(window_ms / (count - 1) * 0.8))
+        selected = [min(items, key=lambda item: abs(item[0] - target)) for target in targets]
+        if any(abs(item[0] - target) > tolerance for item, target in zip(selected, targets, strict=True)):
+            return None
+        if len({item[0] for item in selected}) != count:
+            return None
+        return selected
+
+    @staticmethod
+    def _no_event(message: FrameMessage | FlushMessage) -> NoEventMessage:
         return NoEventMessage(
             stream_id=message.stream_id,
             frame_index=message.frame_index,
@@ -233,6 +557,8 @@ class StreamingManager:
 
     def reset(self, stream_id: str) -> bool:
         self._states.pop(stream_id, None)
+        if self.person_detector is not None:
+            self.person_detector.forget(stream_id)
         return True
 
     def update_config(self, values: dict[str, object]) -> StreamConfig:

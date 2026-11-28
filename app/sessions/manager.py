@@ -5,7 +5,8 @@ from datetime import UTC, datetime, timedelta
 from app.core.config import Settings
 from app.core.errors import ServiceError
 from app.decision.policy import DecisionPolicy
-from app.inference.providers import InferenceProvider
+from app.inference.catalog import model_catalog
+from app.inference.providers import InferenceProvider, MockInferenceProvider
 from app.inference.scenarios import SCENARIOS
 from app.preprocessing.validation import validate_image_bytes
 from app.schemas.contracts import (
@@ -23,6 +24,7 @@ class InferenceSessionState:
     mode: SessionMode
     status: SessionStatus
     scenario_id: str | None
+    model_id: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     last_accessed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     last_frame_index: int = -1
@@ -38,31 +40,99 @@ class InferenceSessionManager:
         self.settings = settings
         self._sessions: dict[str, InferenceSessionState] = {}
         self._global_lock = asyncio.Lock()
+        self.model_id: str | None = None
+        self.on_provider_change = None
+        self.before_release = None
+        self.demo_provider = MockInferenceProvider(settings)
 
     @property
     def active_count(self) -> int:
         return len(self._sessions)
 
-    async def create(self, session_id: str, mode: SessionMode, scenario_id: str | None) -> InferenceSessionResponse:
+    async def create(self, session_id: str, mode: SessionMode, scenario_id: str | None, model_id: str | None = None) -> InferenceSessionResponse:
         async with self._global_lock:
             self.cleanup_expired()
             if len(self._sessions) >= self.settings.max_active_sessions:
                 raise ServiceError("MAX_SESSIONS_REACHED", "Maximum active inference sessions reached.", 503)
-            self.provider.initialize_session(session_id, mode, scenario_id)
+            if mode == SessionMode.LIVE and model_id is not None:
+                await self._select_model(model_id)
+            elif mode == SessionMode.LIVE and self.model_id is not None and model_id is None:
+                model_id = self.model_id
+            selected_provider = self.demo_provider if mode == SessionMode.DEMO else self.provider
+            selected_provider.initialize_session(session_id, mode, scenario_id)
             state = InferenceSessionState(
                 session_id=session_id,
                 mode=mode,
                 status=SessionStatus.ACTIVE,
                 scenario_id=scenario_id,
+                model_id=model_id,
             )
             self._sessions[session_id] = state
             return InferenceSessionResponse(
                 session_id=session_id,
                 mode=mode,
                 status=state.status,
-                model_version=self.provider.model_info().model_version,
+                model_version=selected_provider.model_info().model_version,
                 is_demo=mode == SessionMode.DEMO,
+                model_id=model_id,
+                frame_interval_ms=model_catalog(self.settings)[model_id].frame_interval_ms if model_id in model_catalog(self.settings) else 500,
             )
+
+    async def _select_model(self, model_id: str) -> None:
+        from app.inference.providers import (
+            PBL6InferenceProvider,
+            RealInferenceProvider,
+            Scratch110kInferenceProvider,
+        )
+
+        specs = model_catalog(self.settings)
+        if model_id not in specs:
+            raise ServiceError("UNKNOWN_MODEL", "Selected model is not in the catalog.", 422)
+        if not specs[model_id].available:
+            raise ServiceError("MODEL_NOT_INSTALLED", "Selected model files are missing.", 503)
+        if self.model_id == model_id:
+            return
+        if any(state.mode == SessionMode.LIVE for state in self._sessions.values()):
+            raise ServiceError("MODEL_BUSY", "Another model has active sessions.", 409,
+                               {"active_model_id": self.model_id})
+        old = self.provider
+        self.model_id = None
+        if hasattr(old, "close"):
+            await old.close()
+        if hasattr(old, "runtime"):
+            old.runtime = None
+            old.ready = False
+        import gc
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+        except ImportError:
+            pass
+        if model_id == "full075":
+            provider = RealInferenceProvider(self.settings.model_copy(update={
+                "model_checkpoint_path": str(specs[model_id].required_paths[0].parent),
+                "model_version": "full075",
+            }))
+        elif model_id == "scratch110k":
+            provider = Scratch110kInferenceProvider(self.settings.model_copy(update={
+                "scratch110k_checkpoint_path": str(specs[model_id].required_paths[0]),
+                "scratch110k_vocab_path": str(specs[model_id].required_paths[1]),
+            }))
+        else:
+            provider = PBL6InferenceProvider(self.settings, model_id.split(":", 1)[1])
+        try:
+            await asyncio.to_thread(provider.load)
+        except Exception as exc:
+            raise ServiceError("MODEL_LOAD_FAILED", f"Could not load {model_id}: {exc}", 503) from exc
+        self.provider = provider
+        self.model_id = model_id
+        if self.on_provider_change is not None:
+            self.on_provider_change(provider)
+        del old
 
     def get(self, session_id: str) -> InferenceSessionState:
         state = self._sessions.get(session_id)
@@ -81,7 +151,7 @@ class InferenceSessionManager:
             if state.cursor >= len(SCENARIOS[state.scenario_id]):
                 raise ServiceError("SCENARIO_COMPLETED", "Demo scenario has no remaining events.", 409)
             previous = state.policy.previous_for(SCENARIOS[state.scenario_id][state.cursor].decision)
-            prediction = await self.provider.advance_demo(session_id, state.scenario_id, state.cursor, previous)
+            prediction = await self.demo_provider.advance_demo(session_id, state.scenario_id, state.cursor, previous)
             state.cursor += 1
             state.last_frame_index = prediction.frame_index
             state.last_timestamp_ms = prediction.timestamp_ms
@@ -121,9 +191,12 @@ class InferenceSessionManager:
             return self._response(state)
 
     async def delete(self, session_id: str) -> CompletionResponse:
-        state = self._sessions.pop(session_id, None)
-        if state is not None:
-            self.provider.release_session(session_id)
+        async with self._global_lock:
+            state = self._sessions.pop(session_id, None)
+            if state is not None:
+                if state.mode == SessionMode.LIVE and self.before_release is not None:
+                    await self.before_release()
+                (self.demo_provider if state.mode == SessionMode.DEMO else self.provider).release_session(session_id)
         return CompletionResponse(session_id=session_id, message="Inference session released.")
 
     def cleanup_expired(self) -> int:
@@ -133,8 +206,9 @@ class InferenceSessionManager:
             if state.last_accessed_at < cutoff
         ]
         for session_id in expired:
-            self._sessions.pop(session_id, None)
-            self.provider.release_session(session_id)
+            state = self._sessions.pop(session_id, None)
+            if state is not None:
+                (self.demo_provider if state.mode == SessionMode.DEMO else self.provider).release_session(session_id)
         return len(expired)
 
     def _response(self, state: InferenceSessionState) -> InferenceSessionResponse:
@@ -142,6 +216,8 @@ class InferenceSessionManager:
             session_id=state.session_id,
             mode=state.mode,
             status=state.status,
-            model_version=self.provider.model_info().model_version,
+            model_version=(self.demo_provider if state.mode == SessionMode.DEMO else self.provider).model_info().model_version,
             is_demo=state.mode == SessionMode.DEMO,
+            model_id=state.model_id,
+            frame_interval_ms=model_catalog(self.settings)[state.model_id].frame_interval_ms if state.model_id in model_catalog(self.settings) else 500,
         )

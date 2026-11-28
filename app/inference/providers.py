@@ -1,5 +1,8 @@
 import asyncio
+import base64
+import json
 from pathlib import Path
+from time import perf_counter
 from typing import Protocol
 from uuid import uuid4
 
@@ -108,6 +111,18 @@ class RealInferenceProvider:
         except Exception as exc:
             raise ServiceError("INFERENCE_FAILED", "Full075 inference failed.", 503) from exc
 
+    async def caption_person(
+        self, frames: list[bytes], timestamps_ms: list[int],
+        boxes: list[tuple[float, float, float, float]],
+        peers: list[list[tuple[float, float, float, float]]],
+    ) -> tuple[str, float]:
+        if not self.ready or self.runtime is None:
+            raise ServiceError("MODEL_NOT_READY", "Real inference model is not available.", 503)
+        try:
+            return await asyncio.to_thread(self.runtime.generate_person, frames, timestamps_ms, boxes, peers)
+        except Exception as exc:
+            raise ServiceError("INFERENCE_FAILED", "Full075 person inference failed.", 503) from exc
+
     async def advance_demo(self, session_id: str, scenario_id: str, cursor: int, previous_prediction_id: str | None) -> PredictionResponse:
         raise ServiceError("INVALID_SESSION_MODE", "Real provider does not serve demo scenarios.", 409)
 
@@ -128,8 +143,347 @@ class RealInferenceProvider:
         )
 
 
+class Scratch110kInferenceProvider(RealInferenceProvider):
+    sample_count = 16
+
+    def load(self) -> None:
+        from app.inference.scratch110k import Scratch110kRuntime
+
+        if not self.settings.scratch110k_checkpoint_path:
+            raise RuntimeError(
+                "SCRATCH110K_CHECKPOINT_PATH is required for scratch110k inference."
+            )
+        if not self.settings.scratch110k_vocab_path:
+            raise RuntimeError("SCRATCH110K_VOCAB_PATH is required for scratch110k inference.")
+        runtime = Scratch110kRuntime(
+            Path(self.settings.scratch110k_checkpoint_path),
+            Path(self.settings.scratch110k_vocab_path),
+            self.settings.scratch110k_device,
+        )
+        runtime.load()
+        self.runtime = runtime
+        self.ready = True
+
+    async def caption(self, frames: list[bytes], timestamps_ms: list[int]) -> tuple[str, float]:
+        if not self.ready or self.runtime is None:
+            raise ServiceError("MODEL_NOT_READY", "Scratch110k model is not available.", 503)
+        try:
+            return await asyncio.to_thread(self.runtime.generate, frames, timestamps_ms)
+        except Exception as exc:
+            raise ServiceError("INFERENCE_FAILED", "Scratch110k inference failed.", 503) from exc
+
+    async def caption_person(
+        self, frames: list[bytes], timestamps_ms: list[int],
+        boxes: list[tuple[float, float, float, float]],
+        peers: list[list[tuple[float, float, float, float]]],
+    ) -> tuple[str, float]:
+        if not self.ready or self.runtime is None:
+            raise ServiceError("MODEL_NOT_READY", "Scratch110k model is not available.", 503)
+        try:
+            return await asyncio.to_thread(
+                self.runtime.generate_person, frames, timestamps_ms, boxes, peers
+            )
+        except Exception as exc:
+            raise ServiceError("INFERENCE_FAILED", "Scratch110k person inference failed.", 503) from exc
+
+    def model_info(self) -> ModelInfoResponse:
+        device = self.runtime.device if self.runtime is not None else self.settings.scratch110k_device
+        return ModelInfoResponse(
+            provider="scratch110k",
+            provider_type="REAL",
+            model_name="Scratch110k Conv3D Transformer",
+            model_version=f"scratch110k:{device}",
+            real_model_ready=self.ready,
+            supported_modes=[SessionMode.LIVE] if self.ready else [],
+        )
+
+
+
+class PBL6InferenceProvider(RealInferenceProvider):
+    """Adapter for one PBL6 checkpoint."""
+
+    sample_count = 8
+
+    def __init__(self, settings: Settings, model_key: str) -> None:
+        super().__init__(settings)
+        self.model_key = model_key
+        self.sessions = {}
+
+    def load(self) -> None:
+        import torch
+
+        from app.inference.catalog import PBL6_WEIGHTS
+        from PBL6_AI.pbl6_ai_package.ai_engine import PBL6AIEngine
+
+        requested = self.settings.pbl6_device.lower()
+        if requested == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        elif requested == "cuda" and torch.cuda.is_available():
+            device = "cuda"
+        elif requested == "cpu":
+            device = "cpu"
+        else:
+            raise RuntimeError("PBL6_DEVICE must be auto, cpu, or an available cuda device.")
+        engine = PBL6AIEngine(weights_dir=PBL6_WEIGHTS, device=device, default_model=self.model_key)
+        engine.get_model(self.model_key)
+        self.runtime = engine
+        self.ready = True
+
+    def initialize_session(self, session_id: str, mode: SessionMode, scenario_id: str | None) -> None:
+        super().initialize_session(session_id, mode, scenario_id)
+        self.sessions[session_id] = self.runtime.create_session(
+            session_id, model_key=self.model_key, multi_region=False, step_sec=1.5
+        )
+
+    def release_session(self, session_id: str) -> None:
+        self.sessions.pop(session_id, None)
+        if self.runtime is not None:
+            self.runtime._sessions.pop(session_id, None)
+
+    def push_frame(self, session_id: str, frame: bytes, timestamp_ms: int) -> dict:
+        from PBL6_AI.pbl6_ai_package.ai_engine import decode_image_bytes_to_bgr
+
+        return self.sessions[session_id].push_frame(
+            decode_image_bytes_to_bgr(frame), timestamp_sec=timestamp_ms / 1000
+        )
+
+    def flush(self, session_id: str, timestamp_ms: int) -> dict:
+        return self.sessions[session_id].flush(end_sec=timestamp_ms / 1000)
+
+    def model_info(self) -> ModelInfoResponse:
+        return ModelInfoResponse(
+            provider="pbl6", provider_type="REAL", model_name=self.model_key,
+            model_version=f"pbl6:{self.model_key}", real_model_ready=self.ready,
+            supported_modes=[SessionMode.LIVE] if self.ready else [],
+        )
+
+
+class OpenAIInferenceProvider(RealInferenceProvider):
+    """OpenAI vision captioner for LIVE video snapshots."""
+
+    scene_instruction = (
+        "Review the frames in timestamp order. Return one concise English sentence describing "
+        "only actions directly visible across the sequence. Do not infer identity, intent, "
+        "emotion, or wrongdoing. If no distinct action is visible or the evidence is ambiguous, "
+        "reply exactly UNKNOWN."
+    )
+    person_instruction = (
+        "The image is a four-panel temporal summary. Each numbered panel shows the same instant "
+        "as a full scene and a detail view; the cyan rectangle marks the same tracked person. "
+        "Describe only actions directly visible for that person across the sequence. Do not "
+        "infer identity, intent, emotion, or wrongdoing. If the person's action is unclear, "
+        "reply exactly UNKNOWN. Return one concise English sentence."
+    )
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self.client = None
+
+    def load(self) -> None:
+        secret = self.settings.openai_api_key
+        api_key = secret.get_secret_value().strip() if secret is not None else ""
+        if not api_key:
+            raise RuntimeError("OPENAI_API_KEY is required for INFERENCE_PROVIDER=openai.")
+        try:
+            from openai import AsyncOpenAI
+        except ImportError as exc:
+            raise RuntimeError("Install the AI service dependencies with: python -m pip install -e .") from exc
+
+        self.client = AsyncOpenAI(
+            api_key=api_key,
+            timeout=self.settings.openai_timeout_seconds,
+            max_retries=2,
+        )
+        self.ready = True
+
+    async def caption(self, frames: list[bytes], timestamps_ms: list[int]) -> tuple[str, float]:
+        if len(frames) != 4 or len(timestamps_ms) != 4:
+            raise ServiceError("INVALID_FRAME_WINDOW", "OpenAI captioning requires four frames.", 422)
+        return await self._generate_caption(frames, timestamps_ms, self.scene_instruction)
+
+    async def caption_person(
+        self,
+        frames: list[bytes],
+        timestamps_ms: list[int],
+        boxes: list[tuple[float, float, float, float]],
+        peers: list[list[tuple[float, float, float, float]]],
+    ) -> tuple[str, float]:
+        if len(frames) != 4 or len(timestamps_ms) != 4:
+            raise ServiceError("INVALID_FRAME_WINDOW", "OpenAI captioning requires four frames.", 422)
+        try:
+            import cv2
+            import numpy as np
+
+            from app.inference.personstream.person_target_detail import target_detail_grid
+
+            images = [
+                cv2.imdecode(np.frombuffer(frame, dtype=np.uint8), cv2.IMREAD_COLOR)
+                for frame in frames
+            ]
+            if any(image is None for image in images):
+                raise ValueError("A person-caption frame could not be decoded.")
+            grid, diagnostics = target_detail_grid(images, boxes, peers)
+            if not diagnostics["allowed"]:
+                return "UNKNOWN", 0.0
+            encoded_ok, encoded = cv2.imencode(
+                ".jpg", grid, [cv2.IMWRITE_JPEG_QUALITY, 90]
+            )
+            if not encoded_ok:
+                raise ValueError("The target-detail image could not be encoded.")
+            return await self._generate_caption(
+                [encoded.tobytes()],
+                [timestamps_ms[0]],
+                self.person_instruction + " Panel times in seconds: "
+                + ", ".join(f"{timestamp / 1000:.3f}" for timestamp in timestamps_ms) + ".",
+            )
+        except ServiceError:
+            raise
+        except Exception as exc:
+            raise ServiceError("INFERENCE_FAILED", "OpenAI person inference failed.", 503) from exc
+
+    async def summarize_segments(
+        self, segments: dict[int, list[tuple[int, bytes]]],
+    ) -> tuple[dict[int, str | None], float]:
+        keys = {f"s{start_ms}": start_ms for start_ms in segments}
+        content: list[dict[str, object]] = [{
+            "type": "input_text",
+            "text": (
+                "Mỗi nhóm ảnh có một mã và các mốc thời gian. Hãy trả kết quả cho từng mã. "
+                "Dùng các nhóm khác làm ngữ cảnh, nhưng chỉ mô tả diễn biến nhìn thấy "
+                "trong chính nhóm được hỏi. Viết một câu tiếng Việt ngắn, theo thứ tự thời gian. "
+                "Không suy đoán danh tính, ý định hoặc hành vi phạm pháp. "
+                "Trả null nếu không thấy hành động rõ ràng."
+            ),
+        }]
+        for key, start_ms in keys.items():
+            content.append({"type": "input_text", "text": f"Nhóm {key}, bắt đầu tại {start_ms / 1000:.3f}s"})
+            for timestamp_ms, frame in segments[start_ms]:
+                content.append({"type": "input_text", "text": f"Ảnh tại {timestamp_ms / 1000:.3f}s"})
+                content.append({"type": "input_image", "image_url": self._image_data_url(frame), "detail": "high"})
+
+        output, elapsed = await self._request_caption(content, text={
+            "format": {
+                "type": "json_schema",
+                "name": "segment_captions",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {key: {"type": ["string", "null"]} for key in keys},
+                    "required": list(keys),
+                    "additionalProperties": False,
+                },
+            },
+        })
+        try:
+            parsed = json.loads(output)
+            if not isinstance(parsed, dict) or parsed.keys() != keys.keys() or any(
+                value is not None and not isinstance(value, str) for value in parsed.values()
+            ):
+                raise ValueError("Unexpected segment IDs or caption values.")
+        except ValueError as exc:
+            raise ServiceError("INVALID_SEGMENT_OUTPUT", "OpenAI returned invalid segment captions.", 503) from exc
+        return {
+            start_ms: self._normalize_caption(parsed[key] or "") or None
+            for key, start_ms in keys.items()
+        }, elapsed
+
+    async def _generate_caption(
+        self, frames: list[bytes], timestamps_ms: list[int], instruction: str
+    ) -> tuple[str, float]:
+        if len(frames) != len(timestamps_ms) or not frames:
+            raise ServiceError("INVALID_FRAME_WINDOW", "Frame timestamps do not match the images.", 422)
+
+        content: list[dict[str, object]] = [
+            {
+                "type": "input_text",
+                "text": instruction + "\nFrame timestamps are shown in seconds.",
+            }
+        ]
+        for index, (frame, timestamp_ms) in enumerate(zip(frames, timestamps_ms, strict=True), start=1):
+            content.append(
+                {"type": "input_text", "text": f"Frame {index}: {timestamp_ms / 1000:.3f}s"}
+            )
+            content.append(
+                {
+                    "type": "input_image",
+                    "image_url": self._image_data_url(frame),
+                    "detail": "high",
+                }
+            )
+
+        output, elapsed = await self._request_caption(content)
+        return self._normalize_caption(output), elapsed
+
+    async def _request_caption(
+        self, content: list[dict[str, object]], text: dict | None = None,
+    ) -> tuple[str, float]:
+        if not self.ready or self.client is None:
+            raise ServiceError("MODEL_NOT_READY", "OpenAI inference is not available.", 503)
+        params = {"text": text, "reasoning": {"effort": "low"}} if text is not None else {}
+        started = perf_counter()
+        try:
+            async with asyncio.timeout(self.settings.openai_timeout_seconds):
+                response = await self.client.responses.create(
+                    model=self.settings.openai_model,
+                    input=[{"role": "user", "content": content}],
+                    max_output_tokens=1024 if text is not None else 512,
+                    store=False,
+                    **params,
+                )
+        except TimeoutError as exc:
+            raise ServiceError("OPENAI_TIMEOUT", "OpenAI did not finish before the timeout.", 503) from exc
+        except Exception as exc:
+            raise ServiceError("INFERENCE_FAILED", "OpenAI visual inference failed.", 503) from exc
+
+        if response.status != "completed":
+            raise ServiceError("INFERENCE_INCOMPLETE", "OpenAI did not return a complete caption.", 503)
+        return response.output_text, round((perf_counter() - started) * 1000, 3)
+
+    @staticmethod
+    def _normalize_caption(caption: str) -> str:
+        caption = caption.strip()
+        if caption.upper().rstrip(".! ") in {"UNKNOWN", "NO EVENT", "NO_EVENT"}:
+            return ""
+        return caption
+
+    @staticmethod
+    def _image_data_url(frame: bytes) -> str:
+        if frame.startswith(b"\xff\xd8\xff"):
+            mime_type = "image/jpeg"
+        elif frame.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime_type = "image/png"
+        elif frame.startswith((b"GIF87a", b"GIF89a")):
+            mime_type = "image/gif"
+        elif frame.startswith(b"RIFF") and frame[8:12] == b"WEBP":
+            mime_type = "image/webp"
+        else:
+            raise ServiceError("INVALID_FRAME", "OpenAI vision requires JPEG, PNG, GIF, or WebP frames.", 422)
+        encoded = base64.b64encode(frame).decode("ascii")
+        return f"data:{mime_type};base64,{encoded}"
+
+    async def close(self) -> None:
+        if self.client is not None:
+            await self.client.close()
+            self.client = None
+        self.ready = False
+
+    def model_info(self) -> ModelInfoResponse:
+        return ModelInfoResponse(
+            provider="openai",
+            provider_type="REAL",
+            model_name=self.settings.openai_model,
+            model_version=f"openai:{self.settings.openai_model}",
+            real_model_ready=self.ready,
+            supported_modes=[SessionMode.LIVE] if self.ready else [],
+        )
+
+
 def build_provider(settings: Settings) -> InferenceProvider:
+    if settings.inference_provider.lower() == "openai":
+        return OpenAIInferenceProvider(settings)
     if settings.inference_provider.lower() == "real":
         return RealInferenceProvider(settings)
+    if settings.inference_provider.lower() == "scratch110k":
+        return Scratch110kInferenceProvider(settings)
     return MockInferenceProvider(settings)
 

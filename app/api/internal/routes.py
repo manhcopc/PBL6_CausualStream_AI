@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 
+from app.api.v1.routes import models
 from app.schemas.contracts import (
     CompletionResponse,
     CreateInferenceSessionRequest,
@@ -10,6 +11,7 @@ from app.schemas.contracts import (
     ReadinessResponse,
     SystemStatusResponse,
 )
+from app.schemas.streaming import ModelListResponse
 from app.sessions.manager import InferenceSessionManager
 
 router = APIRouter()
@@ -26,7 +28,7 @@ async def create_session(
     payload: CreateInferenceSessionRequest,
     session_manager: InferenceSessionManager = Depends(get_manager),
 ) -> InferenceSessionResponse:
-    return await session_manager.create(payload.session_id, payload.mode, payload.scenario_id)
+    return await session_manager.create(payload.session_id, payload.mode, payload.scenario_id, payload.model_id)
 
 
 @router.post("/internal/v1/sessions/{session_id}/infer", response_model=PredictionResponse)
@@ -72,13 +74,21 @@ async def delete_session(
 ) -> CompletionResponse:
     from app.main import streaming_manager
 
+    events = await streaming_manager.finalize(session_id)
+    response = await session_manager.delete(session_id)
+    response.analysis_events = [event.model_dump(mode="json") for event in events]
     streaming_manager.reset(session_id)
-    return await session_manager.delete(session_id)
+    return response
 
 
 @router.get("/internal/v1/models/current", response_model=ModelInfoResponse)
 async def model_info(session_manager: InferenceSessionManager = Depends(get_manager)) -> ModelInfoResponse:
     return session_manager.provider.model_info()
+
+
+@router.get("/internal/v1/models", response_model=ModelListResponse)
+async def model_catalog_route() -> ModelListResponse:
+    return await models()
 
 
 @router.get("/internal/v1/system/status", response_model=SystemStatusResponse)

@@ -7,10 +7,161 @@ from httpx import ASGITransport, AsyncClient
 
 from app.core.config import Settings
 from app.core.errors import ServiceError
-from app.inference.providers import RealInferenceProvider
+from app.inference.personstream.person_stream_views import inspect_window
+from app.inference.providers import (
+    RealInferenceProvider,
+    Scratch110kInferenceProvider,
+    build_provider,
+)
 from app.main import app, manager, streaming_manager
-from app.schemas.streaming import FrameMessage, StreamConfig
+from app.schemas.streaming import DetectedPerson, FrameMessage, ObservationMessage, StreamConfig
 from app.streaming.manager import StreamingManager
+
+
+def test_catalog_exposes_six_stable_models_and_capture_profiles():
+    with TestClient(app) as ac:
+        response = ac.get("/v1/models")
+        assert response.status_code == 200
+        models = {item["model_id"]: item for item in response.json()["items"]}
+        assert set(models) == {
+            "full075", "scratch110k", "pbl6:online_lvc_chapter_scratch",
+            "pbl6:online_lvc_scratch", "pbl6:temporal_attn_scratch",
+            "pbl6:s2vt_scratch",
+        }
+        assert models["scratch110k"]["sample_frames"] == 16
+        assert models["scratch110k"]["frame_interval_ms"] == 250
+        assert "chapter_summary" in models["pbl6:online_lvc_chapter_scratch"]["output_types"]
+        unknown = ac.post("/internal/v1/sessions", json={
+            "session_id": "unknown-model", "mode": "LIVE", "model_id": "wrong",
+        })
+        assert unknown.status_code == 422
+
+
+def test_catalog_reports_missing_checkpoints_without_loading_torch(tmp_path, monkeypatch):
+    from app.inference import catalog
+
+    monkeypatch.setattr(catalog, "ROOT", tmp_path)
+    monkeypatch.setattr(catalog, "PBL6_WEIGHTS", tmp_path / "weights")
+    settings = Settings(_env_file=None).model_copy(update={
+        "model_checkpoint_path": None,
+        "scratch110k_checkpoint_path": None,
+        "scratch110k_vocab_path": None,
+    })
+    assert all(not spec.available for spec in catalog.model_catalog(settings).values())
+
+
+def test_scratch110k_provider_and_temporal_sampling():
+    settings = Settings(_env_file=None, inference_provider="scratch110k")
+    provider = build_provider(settings)
+    assert isinstance(provider, Scratch110kInferenceProvider)
+    assert provider.model_info().model_version == "scratch110k:auto"
+
+    four_fps = [(timestamp, b"frame") for timestamp in range(0, 4_001, 250)]
+    selected = StreamingManager._select_temporal_samples(four_fps, 4_000, 16, 4_000)
+    assert selected is not None
+    assert len(selected) == 16
+    assert selected[0][0] == 0
+    assert selected[-1][0] == 4_000
+    assert len({item[0] for item in selected}) == 16
+
+    two_fps = [(timestamp, b"frame") for timestamp in range(0, 4_001, 500)]
+    assert StreamingManager._select_temporal_samples(two_fps, 4_000, 16, 4_000) is None
+
+
+def test_scratch110k_requires_explicit_model_files():
+    provider = Scratch110kInferenceProvider(
+        Settings(_env_file=None, inference_provider="scratch110k")
+    )
+    with pytest.raises(RuntimeError, match="SCRATCH110K_CHECKPOINT_PATH"):
+        provider.load()
+
+
+def test_personstream_geometry_rejects_small_and_nested_targets():
+    target = (0.1, 0.1, 0.4, 0.8)
+    crop = (0.0, 0.0, 0.5, 0.9)
+    assert inspect_window([target] * 4, crop, [[] for _ in range(4)])["allowed"]
+    small = (0.1, 0.1, 0.4, 0.18)
+    assert inspect_window([small] * 4, crop, [[] for _ in range(4)])["reason"] == "target_too_small"
+    nested = (0.15, 0.15, 0.3, 0.7)
+    assert inspect_window([target] * 4, crop, [[nested] for _ in range(4)])["reason"] == "nested_person_ownership_unresolved"
+
+
+def test_person_observation_contract_rejects_invalid_boxes_and_counts():
+    person = DetectedPerson(track_id="P0", generation=0, bbox=(0.1, 0.2, 0.8, 0.9), bbox_timestamp_ms=500)
+    observation = ObservationMessage(stream_id="s", frame_index=1, timestamp_ms=500, persons=[person], number_of_persons_detected=1)
+    assert observation.persons[0].bbox == (0.1, 0.2, 0.8, 0.9)
+    with pytest.raises(ValueError):
+        DetectedPerson(track_id="P0", generation=0, bbox=(0.8, 0.2, 0.1, 0.9), bbox_timestamp_ms=500)
+    with pytest.raises(ValueError):
+        ObservationMessage(stream_id="s", frame_index=1, timestamp_ms=500, persons=[person], number_of_persons_detected=0)
+
+
+@pytest.mark.asyncio
+async def test_person_observation_is_published_before_caption(monkeypatch):
+    import app.streaming.manager as stream_module
+
+    monkeypatch.setattr(stream_module, "validate_image_bytes", lambda *_args: None)
+    settings = Settings(_env_file=None, inference_provider="real")
+    provider = RealInferenceProvider(settings)
+    detector_calls = []
+
+    class FakeDetector:
+        def detect(self, stream_id, _frame, timestamp_ms):
+            detector_calls.append(stream_id)
+            return [DetectedPerson(track_id="P0", generation=0, bbox=(0.1, 0.1, 0.9, 0.9), bbox_timestamp_ms=timestamp_ms)]
+
+    service = StreamingManager(settings, provider)
+    service.person_detector = FakeDetector()
+    observed = []
+
+    async def publish(value):
+        observed.append(value)
+
+    response = await service.process_frame(
+        FrameMessage(stream_id="s", frame_index=0, timestamp_ms=0, image_b64=base64.b64encode(b"fake").decode()),
+        on_observation=publish,
+    )
+    assert detector_calls == ["s"]
+    assert len(observed) == 1 and observed[0].number_of_persons_detected == 1
+    assert response.type == "no_event"
+
+
+@pytest.mark.asyncio
+async def test_person_captions_rotate_between_observed_tracks(monkeypatch):
+    import app.streaming.manager as stream_module
+
+    monkeypatch.setattr(stream_module, "validate_image_bytes", lambda *_args: None)
+    settings = Settings(_env_file=None)
+    provider = RealInferenceProvider(settings)
+    chosen_boxes = []
+
+    async def caption_person(_frames, _times, boxes, peers):
+        chosen_boxes.append((boxes, peers))
+        return "A person is walking.", 25.0
+
+    provider.caption_person = caption_person
+
+    class FakeDetector:
+        def detect(self, _stream_id, _frame, timestamp_ms):
+            return [
+                DetectedPerson(track_id="P0", generation=0, bbox=(0.1, 0.1, 0.4, 0.8), bbox_timestamp_ms=timestamp_ms),
+                DetectedPerson(track_id="P1", generation=0, bbox=(0.6, 0.1, 0.9, 0.8), bbox_timestamp_ms=timestamp_ms),
+            ]
+
+    service = StreamingManager(settings, provider)
+    service.person_detector = FakeDetector()
+    captions = []
+    for index, timestamp in enumerate(range(0, 5_000, 500)):
+        response = await service.process_frame(FrameMessage(
+            stream_id="two-persons", frame_index=index, timestamp_ms=timestamp,
+            image_b64=base64.b64encode(b"fake").decode(),
+        ))
+        if response.type == "observation" and response.caption is not None:
+            captions.append(response.caption)
+    assert [(item.subject_track_id, item.subject_generation) for item in captions] == [("P0", 0), ("P1", 0)]
+    assert chosen_boxes[0][0][0] == (0.1, 0.1, 0.4, 0.8)
+    assert chosen_boxes[0][1][0] == [(0.6, 0.1, 0.9, 0.8)]
+    assert chosen_boxes[1][0][0] == (0.6, 0.1, 0.9, 0.8)
 
 
 @pytest.fixture(autouse=True)

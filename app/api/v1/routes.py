@@ -2,15 +2,16 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from app.core.errors import ServiceError
+from app.inference.catalog import model_catalog
 from app.schemas.contracts import HealthResponse, SessionMode, SessionStatus
 from app.schemas.streaming import (
-    FrameMessage,
     ModelListItem,
     ModelListResponse,
     ResetStreamResponse,
     StreamConfig,
     StreamConfigUpdate,
     StreamErrorMessage,
+    stream_input_adapter,
 )
 
 router = APIRouter()
@@ -30,15 +31,12 @@ async def health() -> HealthResponse:
 @router.get("/v1/models", response_model=ModelListResponse)
 async def models() -> ModelListResponse:
     manager, _ = _managers()
-    info = manager.provider.model_info()
+    specs = model_catalog(manager.settings)
     return ModelListResponse(
         items=[
-            ModelListItem(
-                model_id=info.model_version,
-                provider_type=info.provider_type,
-                streaming_ready=SessionMode.LIVE in info.supported_modes,
-                is_mock=info.provider_type == "MOCK",
-            )
+            ModelListItem(**spec.as_dict(manager.model_id), provider_type="REAL",
+                          streaming_ready=spec.available, is_mock=False)
+            for spec in specs.values()
         ]
     )
 
@@ -75,14 +73,19 @@ async def stream_frames(websocket: WebSocket, stream_id: str) -> None:
             if state.status != SessionStatus.ACTIVE:
                 raise ServiceError("SESSION_NOT_ACTIVE", "Inference session is not active.", 409)
             payload = await websocket.receive_json()
-            message = FrameMessage.model_validate(payload)
+            manager.get(stream_id)
+            message = stream_input_adapter.validate_python(payload)
             if message.stream_id != stream_id:
                 raise ServiceError(
                     "STREAM_ID_MISMATCH",
                     "Message stream_id does not match the WebSocket stream.",
                     409,
                 )
-            response = await streaming_manager.process_frame(message)
+            response = await streaming_manager.process_frame(
+                message,
+                on_observation=lambda observation: websocket.send_json(observation.model_dump(mode="json")),
+                on_analysis_event=lambda event: websocket.send_json(event.model_dump(mode="json")),
+            )
             await websocket.send_json(response.model_dump(mode="json"))
     except WebSocketDisconnect:
         return
@@ -91,7 +94,7 @@ async def stream_frames(websocket: WebSocket, stream_id: str) -> None:
             StreamErrorMessage(
                 code="INVALID_MESSAGE",
                 message="Streaming message does not match contract v1.",
-                details={"errors": exc.errors(include_url=False)},
+                details={"errors": exc.errors(include_url=False, include_context=False, include_input=False)},
             ).model_dump(mode="json")
         )
         await websocket.close(code=4400)

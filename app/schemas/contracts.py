@@ -24,6 +24,7 @@ class CreateInferenceSessionRequest(BaseModel):
     session_id: str
     mode: SessionMode
     scenario_id: str | None = None
+    model_id: str | None = None
 
 
 class InferenceSessionResponse(BaseModel):
@@ -32,6 +33,8 @@ class InferenceSessionResponse(BaseModel):
     status: SessionStatus
     model_version: str
     is_demo: bool
+    model_id: str | None = None
+    frame_interval_ms: int = 500
 
 
 class PredictionResponse(BaseModel):
@@ -54,6 +57,7 @@ class CompletionResponse(BaseModel):
     completed: bool = True
     session_id: str
     message: str
+    analysis_events: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ModelInfoResponse(BaseModel):
