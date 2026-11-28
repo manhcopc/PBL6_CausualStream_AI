@@ -217,6 +217,42 @@ async def test_person_captions_rotate_between_observed_tracks(monkeypatch):
     assert chosen_boxes[1][0][0] == (0.6, 0.1, 0.9, 0.8)
 
 
+@pytest.mark.asyncio
+async def test_scratch110k_falls_back_to_scene_when_person_track_is_missing(monkeypatch):
+    import app.streaming.manager as stream_module
+
+    monkeypatch.setattr(stream_module, "validate_image_bytes", lambda *_args: None)
+    settings = Settings(_env_file=None)
+    provider = Scratch110kInferenceProvider(settings)
+    calls = []
+
+    async def caption(frames, timestamps_ms):
+        calls.append((len(frames), timestamps_ms))
+        return "A person enters the room.", 12.0
+
+    provider.caption = caption
+
+    class MissingTracker:
+        def detect(self, _stream_id, _frame, _timestamp_ms):
+            return []
+
+    service = StreamingManager(settings, provider)
+    service.person_detector = MissingTracker()
+    responses = []
+    for index, timestamp in enumerate(range(0, 4_251, 250)):
+        responses.append(await service.process_frame(FrameMessage(
+            stream_id="missing-person", frame_index=index, timestamp_ms=timestamp,
+            image_b64=base64.b64encode(b"frame").decode(),
+        )))
+
+    captions = [response.caption for response in responses
+                if response.type == "observation" and response.caption is not None]
+    assert len(captions) == 1
+    assert captions[0].caption == "A person enters the room."
+    assert captions[0].subject_track_id is None
+    assert calls[0][0] == 16
+
+
 @pytest.fixture(autouse=True)
 async def clear_sessions():
     manager._sessions.clear()

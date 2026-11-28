@@ -433,10 +433,16 @@ class StreamingManager:
         if selected is None:
             return self._no_event(message)
 
+        return await self._caption_global(state, message, selected)
+
+    async def _caption_global(
+        self, state: StreamingState, message: FrameMessage, selected: list[tuple],
+    ) -> CaptionMessage | NoEventMessage:
+
         async with self._inference_lock:
             caption, inference_ms = await self.provider.caption(
-                [payload for _, payload in selected],
-                [timestamp for timestamp, _ in selected],
+                [item[1] for item in selected],
+                [item[0] for item in selected],
             )
         state.last_inference_ms = message.timestamp_ms
         if not caption:
@@ -483,7 +489,7 @@ class StreamingManager:
 
         eligible = set.intersection(*(keys(item) for item in selected))
         if not eligible:
-            return self._no_event(message)
+            return await self._caption_global(state, message, selected)
         subject = min(eligible, key=lambda key: (state.person_last_caption_ms.get(key, -1), key))
         boxes = [
             next(person.bbox for person in item[2] if (person.track_id, person.generation) == subject)
