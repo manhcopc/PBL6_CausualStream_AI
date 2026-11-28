@@ -179,6 +179,7 @@ class ModelListItem(BaseModel):
     window_ms: int = 1500
     inference_interval_ms: int = 3000
     output_types: list[str] = Field(default_factory=lambda: ["caption"])
+    training_evaluation: list[dict] = Field(default_factory=list)
 
 
 class ModelListResponse(BaseModel):

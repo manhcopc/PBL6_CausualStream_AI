@@ -10,6 +10,8 @@ PBL6 models return `micro_step`, `scene_popup`, and `chapter_summary` messages b
 
 The checkpoint files are local assets, excluded from Git. Obtain them from the project owner and place them at the paths in [MODEL_ASSETS.json](MODEL_ASSETS.json). The project has no public weight download URL yet. Verify copied files with `python scripts/verify_model_assets.py all` (or one of `full075`, `scratch110k`, `pbl6`). The Full075 export contains many tokenizer/config files; its `full-manifest.json` validates all of them when the model loads. Missing assets appear as `available: false`; the service still starts in Mock/Demo mode.
 
+The model catalog includes evaluation snapshots from `PBL6_AI/pbl6_ai_package/weights/MANIFEST.json` where present. These are source-reported values tied to their named evaluation sets; the catalog does not synthesize Accuracy/F1 for models without verified measurements. The AI service periodically expires inactive in-memory sessions and exposes their IDs to the Backend through `/internal/v1/sessions/active` for reconciliation.
+
 ### Windows PowerShell
 
 From this AI repository, install Python 3.11 and run:

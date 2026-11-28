@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -31,10 +32,30 @@ def test_catalog_exposes_six_stable_models_and_capture_profiles():
         assert models["scratch110k"]["sample_frames"] == 16
         assert models["scratch110k"]["frame_interval_ms"] == 250
         assert "chapter_summary" in models["pbl6:online_lvc_chapter_scratch"]["output_types"]
+        chapter_snapshots = models["pbl6:online_lvc_chapter_scratch"]["training_evaluation"]
+        assert {item["dataset"] for item in chapter_snapshots} >= {"Charades", "CCTV"}
+        assert models["full075"]["training_evaluation"] == []
         unknown = ac.post("/internal/v1/sessions", json={
             "session_id": "unknown-model", "mode": "LIVE", "model_id": "wrong",
         })
         assert unknown.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_expired_session_is_released_and_removed_from_active_list():
+    from app.schemas.contracts import SessionMode, SessionStatus
+    from app.sessions.manager import InferenceSessionState
+
+    state = InferenceSessionState(session_id="expired-demo", mode=SessionMode.DEMO,
+                                  status=SessionStatus.ACTIVE, scenario_id="cup_interaction")
+    state.last_accessed_at = datetime.now(UTC) - timedelta(hours=1)
+    manager._sessions[state.session_id] = state
+    try:
+        assert state.session_id in manager.session_ids
+        assert await manager.cleanup_expired() == 1
+        assert state.session_id not in manager.session_ids
+    finally:
+        manager._sessions.pop(state.session_id, None)
 
 
 def test_catalog_reports_missing_checkpoints_without_loading_torch(tmp_path, monkeypatch):
@@ -94,6 +115,32 @@ def test_person_observation_contract_rejects_invalid_boxes_and_counts():
         DetectedPerson(track_id="P0", generation=0, bbox=(0.8, 0.2, 0.1, 0.9), bbox_timestamp_ms=500)
     with pytest.raises(ValueError):
         ObservationMessage(stream_id="s", frame_index=1, timestamp_ms=500, persons=[person], number_of_persons_detected=0)
+
+
+@pytest.mark.asyncio
+async def test_final_chapter_is_replayed_on_completion_retry(monkeypatch):
+    import app.streaming.manager as stream_module
+
+    class FakeChapterProvider:
+        def flush(self, _stream_id, _timestamp_ms):
+            return {"chapter_summary": {"start_sec": 0, "end_sec": 2, "title_vi": "Chương cuối"}}
+
+        def model_info(self):
+            return type("ModelInfo", (), {"model_version": "pbl6:online_lvc_chapter_scratch"})()
+
+    monkeypatch.setattr(stream_module, "PBL6InferenceProvider", FakeChapterProvider)
+    service = StreamingManager(Settings(_env_file=None), FakeChapterProvider())
+    state = stream_module.StreamingState(stream_id="chapter-end")
+    state.last_frame_index = 7
+    state.last_timestamp_ms = 2_000
+    service._states[state.stream_id] = state
+
+    first = await service.finalize("chapter-end")
+    second = await service.finalize("chapter-end")
+    assert len(first) == 1
+    assert first[0].event_type == "chapter_summary"
+    assert first[0].caption == "Chương cuối"
+    assert second == first
 
 
 @pytest.mark.asyncio
@@ -167,10 +214,12 @@ async def test_person_captions_rotate_between_observed_tracks(monkeypatch):
 @pytest.fixture(autouse=True)
 async def clear_sessions():
     manager._sessions.clear()
+    manager._completed.clear()
     streaming_manager._states.clear()
     streaming_manager.config = StreamConfig()
     yield
     manager._sessions.clear()
+    manager._completed.clear()
     streaming_manager._states.clear()
 
 
@@ -217,6 +266,7 @@ async def test_pause_resume_and_delete():
         assert (await ac.post("/internal/v1/sessions/s1/advance")).status_code == 409
         assert (await ac.post("/internal/v1/sessions/s1/resume")).status_code == 200
         assert (await ac.post("/internal/v1/sessions/s1/advance")).status_code == 200
+        assert (await ac.delete("/internal/v1/sessions/s1")).status_code == 200
         assert (await ac.delete("/internal/v1/sessions/s1")).status_code == 200
         assert (await ac.post("/internal/v1/sessions/s1/advance")).status_code == 404
 

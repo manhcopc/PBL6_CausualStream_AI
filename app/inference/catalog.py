@@ -34,6 +34,37 @@ class ModelSpec:
                 return False
         return True
 
+    @property
+    def training_evaluation(self) -> list[dict]:
+        if not self.model_id.startswith("pbl6:"):
+            return []
+        manifest_path = PBL6_WEIGHTS / "MANIFEST.json"
+        try:
+            entry = json.loads(manifest_path.read_text(encoding="utf-8"))["models"][self.model_id.split(":", 1)[1]]
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
+        epoch = entry.get("epoch")
+        source = "PBL6_AI/pbl6_ai_package/weights/MANIFEST.json"
+        snapshots = []
+        for field, dataset, keys in (
+            ("val_metrics", "Validation ghi trong manifest", ("LS", "wLS", "hLS", "hwLS")),
+            ("charades_metrics", "Charades", ("bleu1", "bleu2", "bleu3", "bleu4", "meteor", "rouge_l", "cider")),
+            ("cctv_metrics", "CCTV", ("bleu1", "bleu2", "bleu3", "bleu4", "meteor", "rouge_l", "cider")),
+        ):
+            values = entry.get(field)
+            if isinstance(values, dict):
+                metrics = {key: float(values[key]) for key in keys
+                           if isinstance(values.get(key), (int, float))}
+                if metrics:
+                    snapshots.append({"dataset": dataset, "epoch": epoch, "metrics": metrics, "source": source})
+        boundary = {key: float(entry[key]) for key in (
+            "boundary_f1_4s", "boundary_f1_4s_uca", "boundary_f1_4s_charades")
+            if isinstance(entry.get(key), (int, float))}
+        if boundary:
+            snapshots.append({"dataset": "Boundary evaluation (4s)", "epoch": epoch,
+                              "metrics": boundary, "source": source})
+        return snapshots
+
     def as_dict(self, active_model_id: str | None) -> dict:
         return {
             "model_id": self.model_id,
@@ -45,6 +76,7 @@ class ModelSpec:
             "window_ms": self.window_ms,
             "inference_interval_ms": self.inference_interval_ms,
             "output_types": list(self.output_types),
+            "training_evaluation": self.training_evaluation,
         }
 
 

@@ -39,19 +39,29 @@ class InferenceSessionManager:
         self.provider = provider
         self.settings = settings
         self._sessions: dict[str, InferenceSessionState] = {}
+        self._completed: dict[str, tuple[datetime, CompletionResponse]] = {}
         self._global_lock = asyncio.Lock()
         self.model_id: str | None = None
         self.on_provider_change = None
         self.before_release = None
+        self.after_expire = None
         self.demo_provider = MockInferenceProvider(settings)
 
     @property
     def active_count(self) -> int:
         return len(self._sessions)
 
+    @property
+    def session_ids(self) -> list[str]:
+        return list(self._sessions)
+
+    def completed_response(self, session_id: str) -> CompletionResponse | None:
+        cached = self._completed.get(session_id)
+        return cached[1] if cached is not None else None
+
     async def create(self, session_id: str, mode: SessionMode, scenario_id: str | None, model_id: str | None = None) -> InferenceSessionResponse:
         async with self._global_lock:
-            self.cleanup_expired()
+            self._cleanup_expired_unlocked()
             if len(self._sessions) >= self.settings.max_active_sessions:
                 raise ServiceError("MAX_SESSIONS_REACHED", "Maximum active inference sessions reached.", 503)
             if mode == SessionMode.LIVE and model_id is not None:
@@ -192,15 +202,30 @@ class InferenceSessionManager:
 
     async def delete(self, session_id: str) -> CompletionResponse:
         async with self._global_lock:
-            state = self._sessions.pop(session_id, None)
-            if state is not None:
-                if state.mode == SessionMode.LIVE and self.before_release is not None:
-                    await self.before_release()
-                (self.demo_provider if state.mode == SessionMode.DEMO else self.provider).release_session(session_id)
-        return CompletionResponse(session_id=session_id, message="Inference session released.")
+            cached = self._completed.get(session_id)
+            if cached is not None:
+                return cached[1]
+            state = self._sessions.get(session_id)
+            if state is None:
+                raise ServiceError("SESSION_NOT_FOUND", "Inference session was not found.", 404)
+            if state.mode == SessionMode.LIVE and self.before_release is not None:
+                await self.before_release()
+            (self.demo_provider if state.mode == SessionMode.DEMO else self.provider).release_session(session_id)
+            self._sessions.pop(session_id, None)
+            response = CompletionResponse(session_id=session_id, message="Inference session released.")
+            self._completed[session_id] = (datetime.now(UTC), response)
+            return response
 
-    def cleanup_expired(self) -> int:
+    async def cleanup_expired(self) -> int:
+        async with self._global_lock:
+            return self._cleanup_expired_unlocked()
+
+    def _cleanup_expired_unlocked(self) -> int:
         cutoff = datetime.now(UTC) - timedelta(seconds=self.settings.session_timeout_seconds)
+        completed_cutoff = datetime.now(UTC) - timedelta(seconds=max(86400, self.settings.session_timeout_seconds))
+        for session_id, (completed_at, _) in list(self._completed.items()):
+            if completed_at < completed_cutoff:
+                del self._completed[session_id]
         expired = [
             session_id for session_id, state in self._sessions.items()
             if state.last_accessed_at < cutoff
@@ -209,6 +234,8 @@ class InferenceSessionManager:
             state = self._sessions.pop(session_id, None)
             if state is not None:
                 (self.demo_provider if state.mode == SessionMode.DEMO else self.provider).release_session(session_id)
+                if self.after_expire is not None:
+                    self.after_expire(session_id)
         return len(expired)
 
     def _response(self, state: InferenceSessionState) -> InferenceSessionResponse:

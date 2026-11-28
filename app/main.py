@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -13,21 +14,37 @@ from app.streaming.manager import StreamingManager
 
 settings = get_settings()
 logging.basicConfig(level=settings.log_level.upper())
+logger = logging.getLogger(__name__)
 provider = build_provider(settings)
 manager = InferenceSessionManager(provider, settings)
 streaming_manager = StreamingManager(settings, provider)
 manager.on_provider_change = lambda selected: setattr(streaming_manager, "provider", selected)
 manager.before_release = streaming_manager.wait_for_inference
+manager.after_expire = streaming_manager.reset
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    async def cleanup_loop():
+        while True:
+            await asyncio.sleep(60)
+            try:
+                await manager.cleanup_expired()
+            except Exception:
+                logger.exception("AI session cleanup failed")
+
+    cleanup_task = asyncio.create_task(cleanup_loop())
     try:
         if isinstance(provider, OpenAIInferenceProvider):
             provider.load()
         # Checkpoints are loaded when the first LIVE session selects a model.
         yield
     finally:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
         if isinstance(provider, OpenAIInferenceProvider):
             await provider.close()
 

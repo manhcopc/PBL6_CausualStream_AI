@@ -298,8 +298,10 @@ class StreamingManager:
     async def finalize(self, stream_id: str) -> list[AnalysisEventMessage]:
         state = self._states.get(stream_id)
         if (not isinstance(self.provider, PBL6InferenceProvider) or state is None
-            or state.last_frame_index < 0 or state.last_frame_digest == "flush"):
+            or state.last_frame_index < 0):
             return []
+        if state.last_frame_digest == "flush":
+            return list(state.last_analysis_events)
         events: list[AnalysisEventMessage] = []
 
         async def collect(event: AnalysisEventMessage) -> None:

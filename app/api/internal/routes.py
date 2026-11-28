@@ -74,11 +74,19 @@ async def delete_session(
 ) -> CompletionResponse:
     from app.main import streaming_manager
 
+    cached = session_manager.completed_response(session_id)
+    if cached is not None:
+        return cached
     events = await streaming_manager.finalize(session_id)
     response = await session_manager.delete(session_id)
     response.analysis_events = [event.model_dump(mode="json") for event in events]
     streaming_manager.reset(session_id)
     return response
+
+
+@router.get("/internal/v1/sessions/active")
+async def active_sessions(session_manager: InferenceSessionManager = Depends(get_manager)) -> dict[str, list[str]]:
+    return {"session_ids": session_manager.session_ids}
 
 
 @router.get("/internal/v1/models/current", response_model=ModelInfoResponse)
