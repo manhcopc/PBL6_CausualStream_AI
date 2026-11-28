@@ -34,11 +34,12 @@ from ai_server import create_app
 
 def audit_zero_pretrain_codebase() -> None:
     forbidden = ("IMAGENET1K", "KINETICS400", "Swin3D_T_Weights", "FasterRCNN", "SSDLite", "from_pretrained")
-    for py in sorted((PKG_DIR / "ai_core").glob("*.py")):
+    py_files = sorted((PKG_DIR / "ai_core").rglob("*.py"))
+    for py in py_files:
         txt = py.read_text(encoding="utf-8")
         for token in forbidden:
-            assert token not in txt, f"Forbidden pretrained token '{token}' found in {py.name}!"
-    print("[PASS 1/5] Static Zero-Pretrain audit: 0 pretrained weight references in ai_core/.")
+            assert token not in txt, f"Forbidden pretrained token '{token}' found in {py.relative_to(PKG_DIR)}!"
+    print(f"[PASS 1/5] Static Zero-Pretrain audit: 0 pretrained weight references across {len(py_files)} files in ai_core/.")
 
 
 def test_python_sdk_all_3_models(engine: PBL6AIEngine) -> None:
@@ -51,22 +52,30 @@ def test_python_sdk_all_3_models(engine: PBL6AIEngine) -> None:
         for i in range(8):
             clip[i, 50:150, 30 + i * 8 : 80 + i * 8] = 220
 
-    for key in ("online_lvc_scratch", "temporal_attn_scratch", "s2vt_scratch"):
+    sdk_keys = ["online_lvc_scratch", "temporal_attn_scratch", "s2vt_scratch"]
+    if "online_lvc_v2_purescratch" in engine.available_ckpts:
+        sdk_keys.insert(0, "online_lvc_v2_purescratch")
+
+    for key in sdk_keys:
         res = engine.analyze_clip(clip, model_key=key, multi_region=True, reset_tracker=True)
         assert res["zero_pretrain"] is True
         assert res["model_key"] == key
         assert len(res["closed_probs"]) == 6
         assert len(res["motion_roi_box"]) == 4
         print(
-            f"  - SDK {key:22s}: action={res['action']:8s} ({res['action_vi']}) "
+            f"  - SDK {key:25s}: action={res['action']:8s} | cap='{res['caption'][:42]}' "
             f"| regions={res['multi_region']['region_count']} | {res['latency_ms']:.1f} ms"
         )
 
-    # Also verify pure-physics static silence guard on completely still frame
+    # Also verify pure-physics static & black-frame silence guard
     static_clip = np.full((8, 224, 224, 3), 110, dtype=np.uint8)
     s_res = engine.analyze_clip(static_clip, model_key="online_lvc_scratch", multi_region=True)
     assert s_res["is_silence"] is True, f"Static clip should be silence, got {s_res}"
-    print("[PASS 2/5] Direct Python SDK passed on all 3 100% From-Scratch models + Silence Guard.")
+    if "online_lvc_v2_purescratch" in engine.available_ckpts:
+        black_clip = np.zeros((8, 224, 224, 3), dtype=np.uint8)
+        b_res = engine.analyze_clip(black_clip, model_key="online_lvc_v2_purescratch", multi_region=True)
+        assert b_res["is_silence"] is True, f"V2 black clip should be silence, got {b_res}"
+    print(f"[PASS 2/5] Direct Python SDK passed on all {len(sdk_keys)} 100% From-Scratch models + Silence Guard.")
 
 
 def test_rest_api_endpoints(client: TestClient) -> None:
@@ -83,26 +92,34 @@ def test_rest_api_endpoints(client: TestClient) -> None:
     expected_keys = {"online_lvc_scratch", "temporal_attn_scratch", "s2vt_scratch"}
     if (PKG_DIR / "weights/online_lvc_chapter_scratch.pt").is_file():
         expected_keys.add("online_lvc_chapter_scratch")
+    if (PKG_DIR / "weights/online_lvc_v2_purescratch.pt").is_file():
+        expected_keys.add("online_lvc_v2_purescratch")
     assert {m["key"] for m in models} == expected_keys
     assert all(m["zero_pretrain"] is True for m in models)
+
+    primary_key = "online_lvc_v2_purescratch" if "online_lvc_v2_purescratch" in expected_keys else "online_lvc_scratch"
 
     # /api/v1/analyze/clip
     npz_path = PKG_DIR / "samples/sample_action_8f.npz"
     with npz_path.open("rb") as f:
         r = client.post(
-            "/api/v1/analyze/clip?model_key=online_lvc_scratch&multi_region=true",
+            f"/api/v1/analyze/clip?model_key={primary_key}&multi_region=true",
             files={"file": (npz_path.name, f, "application/octet-stream")},
         )
     assert r.status_code == 200, r.text
     clip_json = r.json()
     assert clip_json["zero_pretrain"] is True and "action_vi" in clip_json
+    if primary_key == "online_lvc_v2_purescratch":
+        exp = clip_json.get("explainability", {})
+        assert len(exp.get("motion_roi_box", [])) == 4
+        assert "boundary_prob" in exp and isinstance(exp.get("top_verbs"), list) and isinstance(exp.get("top_objects"), list)
 
     # /api/v1/analyze/video-chapters (real 22s Trinh Ca Phe video -> popup + flexible ~15s chapter summary!)
     vid_path = PKG_DIR / "samples/sample_trinhcaphe_22s.mp4"
     assert vid_path.exists(), f"Missing sample video {vid_path}"
     with vid_path.open("rb") as f:
         r = client.post(
-            "/api/v1/analyze/video-chapters?model_key=online_lvc_scratch&min_sec=6&target_sec=15&max_sec=28&step_sec=1.5",
+            f"/api/v1/analyze/video-chapters?model_key={primary_key}&min_sec=6&target_sec=15&max_sec=28&step_sec=1.5",
             files={"file": (vid_path.name, f, "video/mp4")},
         )
     assert r.status_code == 200, r.text
@@ -162,8 +179,13 @@ def test_stateful_http_camera_session(client: TestClient) -> None:
 
 def test_websocket_live_stream(client: TestClient) -> None:
     received_types: list[str] = []
+    ws_model = (
+        "online_lvc_v2_purescratch"
+        if (PKG_DIR / "weights/online_lvc_v2_purescratch.pt").is_file()
+        else "online_lvc_scratch"
+    )
     with client.websocket_connect(
-        "/ws/v1/stream/cam_ws_01?model_key=online_lvc_scratch&min_sec=4&target_sec=8&max_sec=14&step_sec=1.5"
+        f"/ws/v1/stream/cam_ws_01?model_key={ws_model}&min_sec=4&target_sec=8&max_sec=14&step_sec=1.5"
     ) as ws:
         ready = ws.receive_json()
         assert ready["type"] == "ready" and ready["zero_pretrain"] is True

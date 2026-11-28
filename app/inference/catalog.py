@@ -50,6 +50,8 @@ class ModelSpec:
             ("val_metrics", "Validation ghi trong manifest", ("LS", "wLS", "hLS", "hwLS")),
             ("charades_metrics", "Charades", ("bleu1", "bleu2", "bleu3", "bleu4", "meteor", "rouge_l", "cider")),
             ("cctv_metrics", "CCTV", ("bleu1", "bleu2", "bleu3", "bleu4", "meteor", "rouge_l", "cider")),
+            ("public_csg_389", "Public CSG 389", ("bleu4", "meteor", "rouge_l", "cider", "verb_acc", "same_cam_grounding", "directional_rev_grounding", "black_silence_rate")),
+            ("uca_official_test_207v", "UCA official test 207 videos", ("task1_bleu1", "task1_bleu2", "task1_bleu4", "task1_rouge_l", "task1_cider", "task2_avg_chapters", "task2_loc_f1", "task2_bleu4", "task2_meteor", "task2_cider", "task2_soda_c")),
         ):
             values = entry.get(field)
             if isinstance(values, dict):
@@ -89,6 +91,7 @@ def model_catalog(settings: Settings) -> dict[str, ModelSpec]:
         ModelSpec("scratch110k", "Scratch110k Conv3D Transformer", 16, 250, settings.scratch110k_window_ms, settings.scratch110k_interval_ms, ("caption",), (scratch, vocab)),
     ]
     for key, name in (
+        ("online_lvc_v2_purescratch", "OnlineLVC V2.5 Pure Scratch"),
         ("online_lvc_chapter_scratch", "OnlineLVC Chapter Scratch"),
         ("online_lvc_scratch", "OnlineLVC Scratch"),
         ("temporal_attn_scratch", "Temporal Attention Scratch"),
@@ -97,6 +100,8 @@ def model_catalog(settings: Settings) -> dict[str, ModelSpec]:
         paths = [PBL6_WEIGHTS / f"{key}.pt", PBL6_WEIGHTS / "vocabulary.json"]
         if key == "online_lvc_chapter_scratch":
             paths.append(PBL6_WEIGHTS / "chapter_vocabulary.json")
+        elif key == "online_lvc_v2_purescratch":
+            paths.append(PBL6_WEIGHTS / "pure_bpe_vocab.json")
         specs.append(ModelSpec(f"pbl6:{key}", name, 8, 250, 1750, 1500,
                                ("micro_step", "scene_popup", "chapter_summary"), tuple(paths)))
     return {spec.model_id: spec for spec in specs}

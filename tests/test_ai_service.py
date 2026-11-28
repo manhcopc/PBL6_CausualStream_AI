@@ -19,19 +19,25 @@ from app.schemas.streaming import DetectedPerson, FrameMessage, ObservationMessa
 from app.streaming.manager import StreamingManager
 
 
-def test_catalog_exposes_six_stable_models_and_capture_profiles():
+def test_catalog_exposes_seven_stable_models_and_capture_profiles():
     with TestClient(app) as ac:
         response = ac.get("/v1/models")
         assert response.status_code == 200
         models = {item["model_id"]: item for item in response.json()["items"]}
         assert set(models) == {
-            "full075", "scratch110k", "pbl6:online_lvc_chapter_scratch",
+            "full075", "scratch110k", "pbl6:online_lvc_v2_purescratch",
+            "pbl6:online_lvc_chapter_scratch",
             "pbl6:online_lvc_scratch", "pbl6:temporal_attn_scratch",
             "pbl6:s2vt_scratch",
         }
         assert models["scratch110k"]["sample_frames"] == 16
         assert models["scratch110k"]["frame_interval_ms"] == 250
         assert "chapter_summary" in models["pbl6:online_lvc_chapter_scratch"]["output_types"]
+        v2 = models["pbl6:online_lvc_v2_purescratch"]
+        assert v2["sample_frames"] == 8
+        assert {item["dataset"] for item in v2["training_evaluation"]} == {
+            "Public CSG 389", "UCA official test 207 videos",
+        }
         chapter_snapshots = models["pbl6:online_lvc_chapter_scratch"]["training_evaluation"]
         assert {item["dataset"] for item in chapter_snapshots} >= {"Charades", "CCTV"}
         assert models["full075"]["training_evaluation"] == []

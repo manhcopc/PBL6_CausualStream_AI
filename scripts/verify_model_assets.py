@@ -38,6 +38,8 @@ def main() -> int:
             weights = ROOT / item["weights_dir"]
             valid = verify(weights / "vocabulary.json", manifest["vocabulary_sha256"]) and valid
             valid = verify(weights / "chapter_vocabulary.json", manifest["chapter_vocabulary_sha256"]) and valid
+            if "pure_bpe_vocab_sha256" in manifest:
+                valid = verify(weights / "pure_bpe_vocab.json", manifest["pure_bpe_vocab_sha256"]) and valid
             for model in manifest["models"].values():
                 valid = verify(weights / model["file"], model["sha256"]) and valid
         else:

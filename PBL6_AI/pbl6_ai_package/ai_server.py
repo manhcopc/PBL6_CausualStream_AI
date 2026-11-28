@@ -63,6 +63,20 @@ def _unletterbox_step(step: dict[str, Any], orig_w: int, orig_h: int) -> dict[st
     out = dict(step)
     if out.get("motion_roi_box"):
         out["motion_roi_box"] = _unletterbox_box(out["motion_roi_box"], orig_w, orig_h)
+    if isinstance(out.get("motion_roi_boxes_all"), list):
+        out["motion_roi_boxes_all"] = [
+            _unletterbox_box(bx, orig_w, orig_h) for bx in out["motion_roi_boxes_all"]
+        ]
+    if isinstance(out.get("explainability"), dict):
+        exp = dict(out["explainability"])
+        if exp.get("motion_roi_box"):
+            exp["motion_roi_box"] = out.get("motion_roi_box", _unletterbox_box(exp["motion_roi_box"], orig_w, orig_h))
+        if isinstance(exp.get("motion_roi_boxes_all"), list):
+            exp["motion_roi_boxes_all"] = out.get(
+                "motion_roi_boxes_all",
+                [_unletterbox_box(bx, orig_w, orig_h) for bx in exp["motion_roi_boxes_all"]],
+            )
+        out["explainability"] = exp
     mp = out.get("multi_region")
     if isinstance(mp, dict) and mp.get("enabled"):
         mp2 = dict(mp)
@@ -87,30 +101,45 @@ def _unletterbox_step(step: dict[str, Any], orig_w: int, orig_h: int) -> dict[st
 
 
 def _discover_demo_videos() -> list[dict[str, Any]]:
-    roots: list[Path] = [PACKAGE_ROOT / "samples"]
+    repo_root = PACKAGE_ROOT.parent
+    # Built-in curated read-only demo sources (never modifies data/)
+    roots: list[tuple[str, Path, int]] = [
+        ("Sample", PACKAGE_ROOT / "samples", 20),
+        ("Cafe", repo_root / "output" / "demo_trinhcaphe" / "raw" / "data-trinhcaphe", 6),
+        ("Cafe-Public", repo_root / "data" / "cafe_public_pilot", 6),
+        ("MEVA-CCTV", repo_root / "data" / "meva_open" / "videos", 8),
+        ("IKEA-ASM", repo_root / "data" / "ikea_asm_source" / "videos", 6),
+        ("MPII-Kitchen", repo_root / "data" / "mpii_cooking2", 4),
+        ("Breakfast", repo_root / "data" / "breakfast_actions" / "videos" / "P05" / "cam01", 4),
+    ]
     extra = os.environ.get("PBL6_VIDEO_DIRS", "")
     for part in extra.split(os.pathsep):
         part = part.strip()
         if part:
             p = Path(part)
             if p.exists():
-                roots.append(p)
+                roots.append(("Custom", p, 20))
     seen: set[Path] = set()
     videos: list[dict[str, Any]] = []
     exts = {".mp4", ".mov", ".avi", ".mkv"}
-    for root in roots:
+    for tag, root, limit in roots:
         if not root.exists():
             continue
+        added = 0
         for p in sorted(root.iterdir()):
+            if added >= limit:
+                break
             if p.is_file() and p.suffix.lower() in exts and p.stat().st_size > 150_000:
                 rp = p.resolve()
                 if rp in seen:
                     continue
                 seen.add(rp)
+                added += 1
                 videos.append(
                     {
                         "id": f"vid_{len(videos) + 1:02d}",
-                        "name": p.name,
+                        "name": f"[{tag}] {p.name}" if tag != "Sample" else p.name,
+                        "domain": tag,
                         "path": str(rp),
                         "size_mb": round(p.stat().st_size / (1024.0 * 1024.0), 2),
                     }
@@ -121,7 +150,7 @@ def _discover_demo_videos() -> list[dict[str, Any]]:
 class SessionCreateRequest(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
 
-    model_key: str = "online_lvc_scratch"
+    model_key: str = "online_lvc_v2_purescratch"
     min_sec: float = 6.0
     target_sec: float = 15.0
     max_sec: float = 28.0
@@ -137,13 +166,13 @@ class FrameBase64Request(BaseModel):
 
 def create_app(engine: PBL6AIEngine | None = None) -> FastAPI:
     app = FastAPI(
-        title="PBL6 Online Live Video Captioning AI Service (100% From-Scratch)",
+        title="PBL6 Online Live Video Captioning AI Service (100% Pure-Scratch V2.5)",
         description=(
-            "Microservice AI 100% tự huấn luyện (Zero-Pretrain, arXiv:2406.14206v2): "
-            "nhận diện hành động trực tuyến nhân quả, theo dõi vùng chuyển động không pretrain, "
-            "và phát sự kiện Popup Cảnh + Tóm tắt Tiêu đề linh động ~15s cho BE/FE."
+            "Microservice AI 100% Pure-PyTorch tự huấn luyện từ đầu (0% Pretrain): "
+            "nhận diện hành động trực tuyến nhân quả với CausalLocalCorrelation2d, Motion-ROI Zoom, "
+            "Window-16 StreamBoundary và Explainability (ROI box, boundary_prob, top_verbs/top_objects)."
         ),
-        version="1.0.0",
+        version="3.1.0",
     )
 
     # Open CORS so FE (React/Vue/Next.js) or BE can call directly during development/demo
@@ -156,7 +185,7 @@ def create_app(engine: PBL6AIEngine | None = None) -> FastAPI:
     )
 
     ai_engine = engine or PBL6AIEngine(
-        default_model=os.environ.get("PBL6_DEFAULT_MODEL", "online_lvc_scratch"),
+        default_model=os.environ.get("PBL6_DEFAULT_MODEL", "online_lvc_v2_purescratch"),
         device=os.environ.get("PBL6_DEVICE") or None,
     )
     app.state.engine = ai_engine
@@ -172,7 +201,7 @@ def create_app(engine: PBL6AIEngine | None = None) -> FastAPI:
     @app.post("/api/v1/analyze/clip", tags=["Inference (Batch)"])
     async def analyze_clip(
         file: UploadFile = File(..., description="Short clip (.mp4, .mov, .avi, or 8-frame .npz)"),
-        model_key: str = Query("online_lvc_scratch"),
+        model_key: str = Query("online_lvc_v2_purescratch"),
         multi_region: bool = Query(True),
     ) -> dict[str, Any]:
         suffix = Path(file.filename or "clip.mp4").suffix.lower() or ".mp4"
@@ -220,7 +249,7 @@ def create_app(engine: PBL6AIEngine | None = None) -> FastAPI:
     @app.post("/api/v1/analyze/video-chapters", tags=["Inference (Batch)"])
     async def analyze_video_chapters(
         file: UploadFile = File(..., description="Video file (.mp4, .mov, .avi)"),
-        model_key: str = Query("online_lvc_scratch"),
+        model_key: str = Query("online_lvc_v2_purescratch"),
         min_sec: float = Query(6.0, ge=2.0, le=30.0),
         target_sec: float = Query(15.0, ge=4.0, le=60.0),
         max_sec: float = Query(28.0, ge=6.0, le=120.0),
@@ -314,7 +343,7 @@ def create_app(engine: PBL6AIEngine | None = None) -> FastAPI:
     async def ws_live_stream(
         websocket: WebSocket,
         camera_id: str,
-        model_key: str = "online_lvc_scratch",
+        model_key: str | None = None,
         min_sec: float = 6.0,
         target_sec: float = 15.0,
         max_sec: float = 28.0,
@@ -332,9 +361,10 @@ def create_app(engine: PBL6AIEngine | None = None) -> FastAPI:
           - `{"type": "chapter_summary", "camera_id": ..., "data": ...}`
         """
         await websocket.accept()
+        resolved_model_key = model_key or ai_engine.default_model
         sess = ai_engine.create_session(
             camera_id=camera_id,
-            model_key=model_key,
+            model_key=resolved_model_key,
             min_sec=min_sec,
             target_sec=target_sec,
             max_sec=max_sec,
@@ -345,7 +375,7 @@ def create_app(engine: PBL6AIEngine | None = None) -> FastAPI:
             {
                 "type": "ready",
                 "camera_id": camera_id,
-                "model_key": model_key,
+                "model_key": resolved_model_key,
                 "zero_pretrain": True,
                 "chapter_config": {"min_sec": min_sec, "target_sec": target_sec, "max_sec": max_sec, "step_sec": step_sec},
             }
@@ -428,7 +458,7 @@ def create_app(engine: PBL6AIEngine | None = None) -> FastAPI:
     async def ws_demo_live(
         websocket: WebSocket,
         video_id: str = "random",
-        model_key: str = "online_lvc_scratch",
+        model_key: str | None = None,
         min_sec: float = 6.0,
         target_sec: float = 15.0,
         max_sec: float = 28.0,
@@ -489,9 +519,10 @@ def create_app(engine: PBL6AIEngine | None = None) -> FastAPI:
         chapter_start = 0.
 
         cam_id = f"demo_{chosen['id']}_{int(time.time())}"
+        resolved_model_key = model_key or ai_engine.default_model
         sess = ai_engine.create_session(
             camera_id=cam_id,
-            model_key=model_key,
+            model_key=resolved_model_key,
             min_sec=min_sec,
             target_sec=target_sec,
             max_sec=max_sec,
@@ -507,7 +538,7 @@ def create_app(engine: PBL6AIEngine | None = None) -> FastAPI:
                 "resolution": f"{orig_w}x{orig_h}",
                 "fps": round(fps, 1),
                 "duration_sec": dur_est,
-                "model_key": model_key,
+                "model_key": resolved_model_key,
                 "zero_pretrain": True,
                 "caption_external_pretrained_weights": False,
                 "person_overlay_detector": "YOLO11s_COCO_counter_view" if person_overlay else None,

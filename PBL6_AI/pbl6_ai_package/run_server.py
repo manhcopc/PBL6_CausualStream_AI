@@ -16,9 +16,15 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
     parser.add_argument(
         "--default-model",
-        default="online_lvc_chapter_scratch",
-        choices=["online_lvc_chapter_scratch", "online_lvc_scratch", "temporal_attn_scratch", "s2vt_scratch"],
-        help="Default 100% from-scratch model (default: online_lvc_chapter_scratch — Run 020 Wide v4)",
+        default="online_lvc_v2_purescratch",
+        choices=[
+            "online_lvc_v2_purescratch",
+            "online_lvc_chapter_scratch",
+            "online_lvc_scratch",
+            "temporal_attn_scratch",
+            "s2vt_scratch",
+        ],
+        help="Default 100% from-scratch model (default: online_lvc_v2_purescratch — V2.5 Pure-Scratch exp013)",
     )
     parser.add_argument("--device", default="", help="Force 'cuda' or 'cpu' (auto-detected if omitted)")
     parser.add_argument(

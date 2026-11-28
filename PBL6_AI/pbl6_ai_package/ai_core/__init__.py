@@ -44,8 +44,15 @@ from .tracker import (
     cluster_interacting_tracks,
     crop_cluster_clip,
 )
+from .v2 import (
+    V2_MODEL_NAMES,
+    OnlineLVCV2Config,
+    OnlineLVCV2PureScratch,
+    OnlineV2StreamState,
+    PureBPETokenizer,
+    build_v2_purescratch_model,
+)
 from .vocab import Vocabulary
-
 __all__ = [
     "LABELS",
     "SPECIAL_TOKENS",
@@ -53,6 +60,12 @@ __all__ = [
     "LVCConfig",
     "Vocabulary",
     "PBL6_MODEL_NAMES",
+    "V2_MODEL_NAMES",
+    "OnlineLVCV2Config",
+    "OnlineLVCV2PureScratch",
+    "OnlineV2StreamState",
+    "PureBPETokenizer",
+    "build_v2_purescratch_model",
     "CausalTSMConv2d",
     "FrameDiffStem",
     "MotionVisualEncoder",
@@ -83,6 +96,12 @@ __all__ = [
     "OnlineChapterStreamState",
     "OnlineLVCChapterScratch",
     "build_chapter_scratch_model",
+    "V2_MODEL_NAMES",
+    "OnlineLVCV2Config",
+    "OnlineLVCV2PureScratch",
+    "OnlineV2StreamState",
+    "PureBPETokenizer",
+    "build_v2_purescratch_model",
     "LiveScoreEvaluator",
     "compute_live_scores",
     "compute_boundary_f1",

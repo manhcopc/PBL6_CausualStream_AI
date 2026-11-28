@@ -27,26 +27,65 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-if __package__:
-    from .ai_core import (
-        CHAPTER_SCRATCH_MODEL_NAMES, LABELS, PBL6_MODEL_NAMES, VI_LABELS,
-        ChapterConfig, LVCConfig, OnlineChapterStreamState, OnlineEventChapterizer,
-        OnlineLVCChapterScratch, Vocabulary, ZeroPretrainMultiRegionPipeline,
-        build_chapter_scratch_model, build_pbl6_scratch_model, extract_motion_roi_clip,
-    )
-    from .person_captioning import merge_person_predictions, prepare_person_clips
-else:
-    from ai_core import (
-        CHAPTER_SCRATCH_MODEL_NAMES, LABELS, PBL6_MODEL_NAMES, VI_LABELS,
-        ChapterConfig, LVCConfig, OnlineChapterStreamState, OnlineEventChapterizer,
-        OnlineLVCChapterScratch, Vocabulary, ZeroPretrainMultiRegionPipeline,
-        build_chapter_scratch_model, build_pbl6_scratch_model, extract_motion_roi_clip,
-    )
-    from person_captioning import merge_person_predictions, prepare_person_clips
+from importlib import import_module
+
+_core = import_module(".ai_core", package=__package__) if __package__ else import_module("ai_core")
+_captions = (import_module(".person_captioning", package=__package__)
+             if __package__ else import_module("person_captioning"))
+
+CHAPTER_SCRATCH_MODEL_NAMES = _core.CHAPTER_SCRATCH_MODEL_NAMES
+LABELS = _core.LABELS
+PBL6_MODEL_NAMES = _core.PBL6_MODEL_NAMES
+V2_MODEL_NAMES = _core.V2_MODEL_NAMES
+VI_LABELS = _core.VI_LABELS
+ChapterConfig = _core.ChapterConfig
+LVCConfig = _core.LVCConfig
+OnlineChapterStreamState = _core.OnlineChapterStreamState
+OnlineEventChapterizer = _core.OnlineEventChapterizer
+OnlineLVCChapterScratch = _core.OnlineLVCChapterScratch
+OnlineLVCV2Config = _core.OnlineLVCV2Config
+OnlineLVCV2PureScratch = _core.OnlineLVCV2PureScratch
+OnlineV2StreamState = _core.OnlineV2StreamState
+PureBPETokenizer = _core.PureBPETokenizer
+Vocabulary = _core.Vocabulary
+ZeroPretrainMultiRegionPipeline = _core.ZeroPretrainMultiRegionPipeline
+build_chapter_scratch_model = _core.build_chapter_scratch_model
+build_pbl6_scratch_model = _core.build_pbl6_scratch_model
+build_v2_purescratch_model = _core.build_v2_purescratch_model
+extract_motion_roi_clip = _core.extract_motion_roi_clip
+merge_person_predictions = _captions.merge_person_predictions
+prepare_person_clips = _captions.prepare_person_clips
+
+
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
+NEURAL_CHAPTER_MODEL_NAMES = (*V2_MODEL_NAMES, *CHAPTER_SCRATCH_MODEL_NAMES)
 
 MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "online_lvc_v2_purescratch": {
+        "title": "OnlineLVC-V2.5-PureScratch (exp013 — 100% Pure-PyTorch, 0% Pretrain, 25.4 ms)",
+        "role": "Mô hình chủ lực mới nhất — CausalLocalCorrelation2d + Tighter Motion-Zoom + Window-16 StreamBoundary + Antonym NLL Margin (CIDEr 2.035 [+63% vs v4], UCA SODA_c 5.68 [4.4x PDVC])",
+        "params_m": 29.62,
+        "recommended": True,
+        "pure_pytorch": True,
+        "supports_memory": True,
+        "supports_learned_boundary": True,
+        "supports_full_sentence": True,
+        "benchmark": {
+            "zero_pretrain": True,
+            "pure_pytorch": True,
+            "gpu_latency_ms": 25.4,
+            "vram_mib": 1150,
+            "public_389_bleu4": 0.2950,
+            "public_389_rouge_l": 0.5774,
+            "public_389_cider": 2.0350,
+            "public_389_verb_acc": 0.2416,
+            "public_389_samecam": 0.6144,
+            "uca_task1_cider": 18.68,
+            "uca_task2_loc_f1": 17.49,
+            "uca_task2_soda_c": 5.68,
+        },
+    },
     "online_lvc_chapter_scratch": {
         "title": "OnlineLVC-Chapter-Scratch (Run 020 — Hierarchical 100% From-Scratch, 0 Pretrain)",
         "role": "Mô hình nâng cấp Run 020 — Encoder Scratch + Learned Event Boundary Head + Chapter Title Transformer Decoder + InfoNCE",
@@ -169,13 +208,27 @@ class CameraStreamSession:
         )
         self._mem_tokens: torch.Tensor | None = None
         self._mem_weights: torch.Tensor | None = None
-        self._chapter_state = OnlineChapterStreamState()
+        self._chapter_state: Any = (
+            OnlineV2StreamState() if model_key in V2_MODEL_NAMES else OnlineChapterStreamState()
+        )
         self._start_wall: float | None = None
         self._last_infer_t: float = -1e9
         self._last_infer_frame_count: int = 0
         self._frames_received: int = 0
         self._steps_emitted: int = 0
+        self._stable_caption: str = ""
+        self._pending_caption: str = ""
+        self._pending_streak: int = 0
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _caption_jaccard(a: str, b: str) -> float:
+        stop = {"a", "an", "the", "is", "are", "in", "on", "at", "to", "of", "near", "by", "person", "people"}
+        ta = {w.strip(".,!?") for w in a.lower().split() if len(w.strip(".,!?")) > 1} - stop
+        tb = {w.strip(".,!?") for w in b.lower().split() if len(w.strip(".,!?")) > 1} - stop
+        if not ta or not tb:
+            return 0.0
+        return float(len(ta & tb)) / float(len(ta | tb))
 
     def reset(self) -> None:
         with self._lock:
@@ -184,12 +237,17 @@ class CameraStreamSession:
             self.chapterizer.reset()
             self._mem_tokens = None
             self._mem_weights = None
-            self._chapter_state = OnlineChapterStreamState()
+            self._chapter_state = (
+                OnlineV2StreamState() if self.model_key in V2_MODEL_NAMES else OnlineChapterStreamState()
+            )
             self._start_wall = None
             self._last_infer_t = -1e9
             self._last_infer_frame_count = 0
             self._frames_received = 0
             self._steps_emitted = 0
+            self._stable_caption = ""
+            self._pending_caption = ""
+            self._pending_streak = 0
 
     def push_frame(
         self,
@@ -227,7 +285,7 @@ class CameraStreamSession:
             # The new step begins at the first sample beyond the preceding inference window.
             fresh_count = self._frames_received - self._last_infer_frame_count
             first_new = max(0, len(window) - fresh_count)
-            has_neural_chapters = self.model_key in CHAPTER_SCRATCH_MODEL_NAMES
+            has_neural_chapters = self.model_key in NEURAL_CHAPTER_MODEL_NAMES
             res, mem_t, mem_w = self.engine._infer_clip_internal(
                 frames_rgb_u8=clip,
                 model_key=self.model_key,
@@ -243,6 +301,38 @@ class CameraStreamSession:
             self._last_infer_t = t_sec
             self._last_infer_frame_count = self._frames_received
             self._steps_emitted += 1
+
+            # Causal temporal anti-jitter hysteresis (instant reset on scene boundary >= 0.52)
+            if res["is_silence"]:
+                self._stable_caption = ""
+                self._pending_caption = ""
+                self._pending_streak = 0
+            else:
+                cur_cap = str(res["caption"]).strip()
+                bnd_p = float(res.get("boundary_prob") or 0.0)
+                act_p = float(res.get("active_prob") or 0.0)
+                if not self._stable_caption or bnd_p >= 0.52:
+                    self._stable_caption = cur_cap
+                    self._pending_caption = ""
+                    self._pending_streak = 0
+                elif self._caption_jaccard(cur_cap, self._stable_caption) >= 0.55:
+                    res["caption"] = self._stable_caption
+                    res["action_vi"] = self._stable_caption
+                    self._pending_caption = ""
+                    self._pending_streak = 0
+                elif (
+                    act_p >= 0.82
+                    or self._pending_streak >= 1
+                    or (self._pending_caption and self._caption_jaccard(cur_cap, self._pending_caption) >= 0.50)
+                ):
+                    self._stable_caption = cur_cap
+                    self._pending_caption = ""
+                    self._pending_streak = 0
+                else:
+                    self._pending_caption = cur_cap
+                    self._pending_streak += 1
+                    res["caption"] = self._stable_caption
+                    res["action_vi"] = self._stable_caption
 
             decode_fn = None
             if has_neural_chapters:
@@ -285,7 +375,7 @@ class CameraStreamSession:
         """Finalize and summarize the currently open chapter cleanly."""
         with self._lock:
             neural_sum = None
-            if self.model_key in CHAPTER_SCRATCH_MODEL_NAMES and self._chapter_state.chapter_rich_tokens:
+            if self.model_key in NEURAL_CHAPTER_MODEL_NAMES and self._chapter_state.chapter_rich_tokens:
                 neural_sum = self.engine.decode_chapter_summary(self.model_key, self._chapter_state)
                 self._chapter_state.reset_chapter_memory()
             if end_sec is None and self.buffer:
@@ -307,7 +397,7 @@ class PBL6AIEngine:
         weights_dir: str | Path | None = None,
         device: str | None = None,
         use_fp16: bool = True,
-        default_model: str = "online_lvc_scratch",
+        default_model: str = "online_lvc_v2_purescratch",
         motion_silence_thresh: float = 0.028,
     ):
         self.weights_dir = Path(weights_dir) if weights_dir else (PACKAGE_ROOT / "weights")
@@ -331,7 +421,7 @@ class PBL6AIEngine:
         )
 
         self.available_ckpts: dict[str, Path] = {}
-        for key in (*CHAPTER_SCRATCH_MODEL_NAMES, *PBL6_MODEL_NAMES):
+        for key in (*V2_MODEL_NAMES, *CHAPTER_SCRATCH_MODEL_NAMES, *PBL6_MODEL_NAMES):
             p = self.weights_dir / f"{key}.pt"
             if p.exists():
                 self.available_ckpts[key] = p
@@ -343,6 +433,10 @@ class PBL6AIEngine:
         chapter_vocab_path = self.weights_dir / "chapter_vocabulary.json"
         self.chapter_vocab: Vocabulary | None = (
             Vocabulary.from_json(chapter_vocab_path) if chapter_vocab_path.exists() else None
+        )
+        v2_bpe_path = self.weights_dir / "pure_bpe_vocab.json"
+        self.v2_bpe: PureBPETokenizer | None = (
+            PureBPETokenizer.load(v2_bpe_path) if v2_bpe_path.exists() else None
         )
 
         self._models: dict[str, torch.nn.Module] = {}
@@ -399,16 +493,33 @@ class PBL6AIEngine:
             if key in self._models:
                 return self._models[key]
             ckpt_path = self.available_ckpts[key]
-            payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
             if isinstance(payload, dict) and payload.get("initialization") not in (
                 None,
                 "random",
                 "random_100pct_zero_pretrain",
+                "random_100pct_zero_pretrain_pure_pytorch",
             ):
                 raise ValueError(f"Checkpoint {ckpt_path} is not 100% from-scratch random-init!")
             state = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
 
-            if key in CHAPTER_SCRATCH_MODEL_NAMES:
+            if key in V2_MODEL_NAMES:
+                if self.v2_bpe is None:
+                    raise FileNotFoundError(f"Missing pure_bpe_vocab.json in {self.weights_dir}")
+                raw_cfg = payload.get("cfg") if isinstance(payload, dict) else None
+                if isinstance(raw_cfg, dict):
+                    valid_fields = set(OnlineLVCV2Config.__dataclass_fields__.keys())
+                    cfg_v2 = OnlineLVCV2Config(**{k: v for k, v in raw_cfg.items() if k in valid_fields})
+                else:
+                    cfg_v2 = OnlineLVCV2Config(vocab_size=len(self.v2_bpe))
+                model = build_v2_purescratch_model(cfg=cfg_v2)
+                model.load_compatible_state_dict(state)
+                model.to(self.device).eval()
+                dummy = torch.zeros((1, self.cfg.frames_per_segment, 3, 224, 224), device=self.device)
+                with torch.inference_mode():
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_fp16, cache_enabled=False):
+                        _ = model.predict_sentences(dummy, self.v2_bpe, beam_size=1, max_words=8)
+            elif key in CHAPTER_SCRATCH_MODEL_NAMES:
                 dim = int(payload.get("dim", 384)) if isinstance(payload, dict) else 384
                 dec_layers = int(payload.get("dec_layers", 3)) if isinstance(payload, dict) else 3
                 bow_size = int(payload.get("bow_size", 512)) if isinstance(payload, dict) else 512
@@ -449,21 +560,30 @@ class PBL6AIEngine:
 
     @torch.inference_mode()
     def record_chapter_step(
-        self, model_key: str, state: OnlineChapterStreamState, frames_rgb_u8: np.ndarray
+        self, model_key: str, state: Any, frames_rgb_u8: np.ndarray
     ) -> None:
         model = self.get_model(model_key)
-        if not isinstance(model, OnlineLVCChapterScratch):
+        if not isinstance(model, (OnlineLVCChapterScratch, OnlineLVCV2PureScratch)):
             return
         idx = np.linspace(0, len(frames_rgb_u8) - 1, self.cfg.frames_per_segment).round().astype(int)
         frames = torch.from_numpy(frames_rgb_u8[idx]).to(self.device).permute(0, 3, 1, 2)
         frames = frames.unsqueeze(0).float() / 127.5 - 1.0
+        amp_dtype = torch.bfloat16 if isinstance(model, OnlineLVCV2PureScratch) else torch.float16
         with self._lock:
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=self.use_fp16, cache_enabled=False):
                 model.record_chapter_step(frames, state)
 
     @torch.inference_mode()
-    def decode_chapter_summary(self, model_key: str, state: OnlineChapterStreamState) -> str:
+    def decode_chapter_summary(self, model_key: str, state: Any) -> str:
         model = self.get_model(model_key)
+        if isinstance(model, OnlineLVCV2PureScratch):
+            if self.v2_bpe is None:
+                return ""
+            with self._lock:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_fp16, cache_enabled=False):
+                    return model.decode_chapter_from_state(
+                        state, self.v2_bpe, beam_size=3, max_words=32, grounded_decode=True
+                    )
         if not isinstance(model, OnlineLVCChapterScratch):
             return ""
         v_obj = self.chapter_vocab or self.vocab
@@ -476,7 +596,7 @@ class PBL6AIEngine:
         self,
         frames_rgb_u8: np.ndarray,
         people: list[dict[str, Any]],
-        model_key: str = "online_lvc_chapter_scratch",
+        model_key: str = "online_lvc_v2_purescratch",
     ) -> list[dict[str, Any]]:
         """Generate one temporal caption for each detector-aligned person crop."""
         if not people:
@@ -492,7 +612,7 @@ class PBL6AIEngine:
     @torch.inference_mode()
     def caption_person_clips(self, clips, people, model_key):
         model = self.get_model(model_key)
-        if not isinstance(model, OnlineLVCChapterScratch):
+        if not isinstance(model, (OnlineLVCChapterScratch, OnlineLVCV2PureScratch)):
             return merge_person_predictions(people, [])
 
         batch = (
@@ -503,6 +623,21 @@ class PBL6AIEngine:
             / 127.5
             - 1.0
         )
+        if isinstance(model, OnlineLVCV2PureScratch):
+            if self.v2_bpe is None:
+                return merge_person_predictions(people, [])
+            with self._lock:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_fp16, cache_enabled=False):
+                    predictions = model.predict_sentences(
+                        batch,
+                        self.v2_bpe,
+                        beam_size=1,
+                        max_words=28,
+                        act_threshold=0.0,
+                        input_mode=1,
+                        grounded_decode=True,
+                    )
+            return merge_person_predictions(people, predictions)
         vocab = self.chapter_vocab or self.vocab
         with self._lock:
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
@@ -553,26 +688,40 @@ class PBL6AIEngine:
             - 1.0
         )
 
-        # --- Hot-Swap Branch: Run 020 Hierarchical OnlineLVCChapterScratch (same JSON contract!) ---
-        if isinstance(model, OnlineLVCChapterScratch):
-            v_obj = self.chapter_vocab or self.vocab
+        # --- Hot-Swap Branch: OnlineLVC-V2-PureScratch & Run 020 OnlineLVCChapterScratch (same JSON contract!) ---
+        if isinstance(model, (OnlineLVCChapterScratch, OnlineLVCV2PureScratch)):
+            is_v2 = isinstance(model, OnlineLVCV2PureScratch)
+            v_obj = self.v2_bpe if is_v2 else (self.chapter_vocab or self.vocab)
+            amp_dtype = torch.bfloat16 if is_v2 else torch.float16
             with self._lock:
                 if self.device == "cuda":
                     torch.cuda.synchronize()
                 t0 = time.perf_counter()
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=self.use_fp16, cache_enabled=False):
                     if chapter_state is not None:
-                        step_res = model.step_causal_stream(
-                            x_batch[:1], chapter_state, v_obj, beam_size=1, record_chapter=False
-                        )
+                        if is_v2:
+                            step_res = model.step_causal_stream(
+                                x_batch[:1], chapter_state, v_obj, beam_size=1, record_chapter=False, grounded_decode=True
+                            )
+                        else:
+                            step_res = model.step_causal_stream(
+                                x_batch[:1], chapter_state, v_obj, beam_size=1, record_chapter=False
+                            )
                     else:
-                        s0 = model.predict_sentences(x_batch[:1], v_obj, beam_size=1)[0]
+                        if is_v2:
+                            s0 = model.predict_sentences(x_batch[:1], v_obj, beam_size=1, grounded_decode=True)[0]
+                        else:
+                            s0 = model.predict_sentences(x_batch[:1], v_obj, beam_size=1)[0]
                         step_res = {**s0, "start_prob": 0.0, "end_prob": 0.0, "shift_prob": 0.0, "boundary_prob": 0.0}
-                    cluster_preds = (
-                        model.predict_sentences(x_batch[1:], v_obj, beam_size=1, max_words=16)
-                        if x_batch.shape[0] > 1
-                        else []
-                    )
+                    if x_batch.shape[0] > 1:
+                        if is_v2:
+                            cluster_preds = model.predict_sentences(
+                                x_batch[1:], v_obj, beam_size=1, max_words=16, input_mode=1, grounded_decode=True
+                            )
+                        else:
+                            cluster_preds = model.predict_sentences(x_batch[1:], v_obj, beam_size=1, max_words=16)
+                    else:
+                        cluster_preds = []
                 if self.device == "cuda":
                     torch.cuda.synchronize()
                 model_ms = (time.perf_counter() - t0) * 1000.0
@@ -585,7 +734,16 @@ class PBL6AIEngine:
             roi_box = step_res["roi_box"]
 
             reg_cnt = mp_info["region_count"] if mp_info is not None else 0
-            motion_static = (peak_gap < self.motion_silence_thresh) and (not multi_region or reg_cnt == 0)
+            # Pure-physics Zero-Pretrain Silence Guard:
+            # Preserve high-confidence (`act_p >= 0.78`) wide-angle neural detections (e.g. distant MEVA/MPII actors
+            # smaller than EMA blob area) unless frames are literally static (`peak_gap < 0.004`).
+            true_sensor_static = (peak_gap < 0.004) or (
+                (peak_gap < self.motion_silence_thresh) and (not multi_region or reg_cnt == 0) and act_p < 0.78
+            )
+            weak_diffuse_noise = (
+                multi_region and reg_cnt == 0 and act_p < 0.68 and (peak_gap < 0.14 or zoom_conf < 0.015)
+            )
+            motion_static = true_sensor_static or weak_diffuse_noise
             motion_override = bool(motion_static and raw_cap.lower() != "silence")
             is_silence = bool(step_res["is_silence"] or motion_override)
             final_cap = "silence" if is_silence else raw_cap
@@ -610,7 +768,7 @@ class PBL6AIEngine:
                             "is_interaction": cl["is_interaction"],
                             "motion_energy": cl["motion_energy"],
                             "action": c_cap,
-                            "action_vi": VI_LABELS.get(c_cap.lower(), c_cap),
+                            "action_vi": "No notable activity" if c_cap.lower() == "silence" else c_cap,
                             "is_silence": c_cap.lower() == "silence",
                             "active_prob": round(1.0 - c_sil, 3),
                         }
@@ -627,7 +785,7 @@ class PBL6AIEngine:
 
             total_ms = model_ms + (mp_info["detect_ms"] if mp_info is not None else 0.0)
             ranked = [
-                {"label": lbl, "label_vi": VI_LABELS[lbl], "prob": round(act_p if lbl == mapped_act else (1.0 - act_p) / 5.0, 4)}
+                {"label": lbl, "label_vi": lbl.capitalize(), "prob": round(act_p if lbl == mapped_act else (1.0 - act_p) / 5.0, 4)}
                 for lbl in LABELS
             ]
             ranked.sort(key=lambda item: item["prob"], reverse=True)
@@ -636,7 +794,7 @@ class PBL6AIEngine:
                 "zero_pretrain": True,
                 "action": mapped_act,
                 "caption": final_cap,
-                "action_vi": VI_LABELS["silence"] if is_silence else final_cap,
+                "action_vi": "Quiet scene — no notable motion" if is_silence else final_cap,
                 "raw_model_action": raw_cap,
                 "motion_silence_override": motion_override,
                 "is_silence": is_silence,
@@ -650,8 +808,29 @@ class PBL6AIEngine:
                 "closed_top1": ranked[0]["label"],
                 "closed_probs": ranked,
                 "motion_roi_box": roi_box,
+                "motion_roi_boxes_all": step_res.get("roi_boxes_all", [roi_box]),
                 "motion_peak_gap": round(peak_gap, 4),
                 "motion_zoom_conf": round(zoom_conf, 4),
+                "top_verbs": step_res.get("top_verbs", []),
+                "top_objects": step_res.get("top_objects", []),
+                "top_verbs_scored": step_res.get("top_verbs_scored", []),
+                "top_objects_scored": step_res.get("top_objects_scored", []),
+                "explainability": {
+                    "motion_roi_box": roi_box,
+                    "motion_roi_boxes_all": step_res.get("roi_boxes_all", [roi_box]),
+                    "motion_peak_gap": round(peak_gap, 4),
+                    "motion_zoom_conf": round(zoom_conf, 4),
+                    "boundary_prob": round(float(step_res.get("boundary_prob", 0.0)), 4),
+                    "start_prob": round(float(step_res.get("start_prob", 0.0)), 4),
+                    "end_prob": round(float(step_res.get("end_prob", 0.0)), 4),
+                    "shift_prob": round(float(step_res.get("shift_prob", 0.0)), 4),
+                    "active_prob": round(act_p, 4),
+                    "top_verbs": step_res.get("top_verbs_scored")
+                    or [{"label": v, "prob": None} for v in step_res.get("top_verbs", [])],
+                    "top_objects": step_res.get("top_objects_scored")
+                    or [{"label": o, "prob": None} for o in step_res.get("top_objects", [])],
+                },
+                "pure_pytorch": is_v2,
                 "latency_ms": round(total_ms, 2),
                 "model_latency_ms": round(model_ms, 2),
                 "fps_equiv": round(1000.0 / max(1e-3, total_ms), 1),
@@ -753,8 +932,28 @@ class PBL6AIEngine:
             "closed_top1": ranked[0]["label"],
             "closed_probs": ranked,
             "motion_roi_box": roi_box,
+            "motion_roi_boxes_all": [roi_box],
             "motion_peak_gap": round(peak_gap, 4),
             "motion_zoom_conf": round(zoom_conf, 4),
+            "boundary_prob": 0.0,
+            "start_prob": 0.0,
+            "end_prob": 0.0,
+            "shift_prob": 0.0,
+            "top_verbs": [ranked[0]["label"]] if ranked else [],
+            "top_objects": [],
+            "explainability": {
+                "motion_roi_box": roi_box,
+                "motion_roi_boxes_all": [roi_box],
+                "motion_peak_gap": round(peak_gap, 4),
+                "motion_zoom_conf": round(zoom_conf, 4),
+                "boundary_prob": 0.0,
+                "start_prob": 0.0,
+                "end_prob": 0.0,
+                "shift_prob": 0.0,
+                "active_prob": round(act_p, 4),
+                "top_verbs": [{"label": item["label"], "prob": item["prob"]} for item in ranked[:3]],
+                "top_objects": [],
+            },
             "latency_ms": round(total_ms, 2),
             "model_latency_ms": round(model_ms, 2),
             "fps_equiv": round(1000.0 / max(1e-3, total_ms), 1),

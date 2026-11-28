@@ -73,8 +73,11 @@ class ChapterConfig:
     shift_sim_thresh: float = 0.25
     soft_sim_thresh: float = 0.45
     step_sec: float = 1.5
-    neural_boundary_thresh: float = 0.48
-    neural_soft_thresh: float = 0.32
+    neural_boundary_thresh: float = 0.52
+    neural_soft_thresh: float = 0.35
+    neural_boundary_confirm_steps: int = 2
+    dedup_jaccard_thresh: float = 0.72
+    dedup_max_gap_sec: float = 2.5
 
 
 @dataclass
@@ -85,6 +88,7 @@ class _OpenChapter:
     steps: list[dict[str, Any]] = field(default_factory=list)
     silence_streak_sec: float = 0.0
     shift_streak: int = 0
+    neural_bnd_streak: int = 0
     best_step_offset: int = 0
     best_step_score: float = -1.0
 
@@ -129,43 +133,31 @@ def summarize_chapter_steps(
     primary_action = ranked_actions[0] if ranked_actions else "silence"
 
     if is_quiet_chapter or (max_r == 0 and not ranked_actions):
-        title_vi = "Không gian yên tĩnh (không phát hiện chuyển động đáng chú ý)"
-        summary_en = "quiet surveillance scene with no notable foreground motion"
+        title_en = "Quiet scene (no notable foreground activity)"
+        summary_en = "Quiet surveillance scene with no notable foreground motion."
         severity = "quiet"
     else:
         if max_r >= 4:
-            subj_vi = f"Nhiều vùng hoạt động ({min_r}–{max_r} cụm)" if min_r != max_r else f"Nhiều vùng hoạt động ({max_r} cụm)"
-            subj_en = f"{max_r} active moving regions"
+            subj_en = (
+                f"Multiple active regions ({min_r}–{max_r} clusters)"
+                if min_r != max_r
+                else f"Multiple active regions ({max_r} clusters)"
+            )
         elif max_r >= 2:
-            subj_vi = f"{min_r}–{max_r} đối tượng chuyển động" if min_r != max_r else f"{max_r} đối tượng chuyển động"
-            subj_en = f"{max_r} moving subjects"
+            subj_en = f"{min_r}–{max_r} moving subjects" if min_r != max_r else f"{max_r} moving subjects"
         elif max_r == 1:
-            subj_vi = "1 đối tượng chuyển động"
-            subj_en = "1 moving subject"
+            subj_en = "1 active subject"
         else:
-            subj_vi = "Chuyển động khung hình"
-            subj_en = "foreground motion"
+            subj_en = "Foreground activity"
 
-        verbs_vi: list[str] = []
-        if has_interaction:
-            verbs_vi.append("tương tác gần")
-        for act in ranked_actions[:2]:
-            phrase = _ACTION_VI.get(act)
-            if phrase and phrase not in verbs_vi:
-                verbs_vi.append(phrase)
-        if not verbs_vi:
-            verbs_vi.append("hoạt động liên tục")
-
-        title_vi = f"{subj_vi}: {', '.join(verbs_vi[:2])}"
         act_en = ", ".join(_ACTION_EN.get(a, a) for a in ranked_actions[:2]) if ranked_actions else "ongoing activity"
         inter_tag = " with close interaction" if has_interaction else ""
-        summary_en = (
-            neural_summary_en.strip()
-            if (neural_summary_en and neural_summary_en.strip() and neural_summary_en.strip().lower() != "silence")
-            else f"{subj_en}{inter_tag}: {act_en}"
-        )
         if neural_summary_en and neural_summary_en.strip() and neural_summary_en.strip().lower() != "silence":
-            title_vi = f"{subj_vi}: {neural_summary_en.strip()}"
+            summary_en = neural_summary_en.strip()
+            title_en = summary_en
+        else:
+            summary_en = f"{subj_en}{inter_tag}: {act_en}."
+            title_en = summary_en
         severity = "crowd" if max_r >= 4 or has_interaction else "active"
 
     return {
@@ -175,7 +167,8 @@ def summarize_chapter_steps(
         "end_sec": end_sec,
         "duration_sec": dur,
         "time_range": f"{format_mmss(start_sec)}–{format_mmss(end_sec)}",
-        "title_vi": title_vi,
+        "title_en": title_en,
+        "title_vi": title_en,
         "summary_en": summary_en,
         "primary_action": primary_action,
         "dominant_actions": ranked_actions,
@@ -240,6 +233,36 @@ class OnlineEventChapterizer:
         summary["best_step_offset"] = ch.best_step_offset
         summary["evidence_start_sec"] = ch.start_sec
         summary["evidence_end_sec"] = end_sec
+        summary["merged_count"] = 1
+        summary["merged_into_previous"] = False
+
+        # Anti-fragmentation: merge adjacent near-duplicate chapters cleanly
+        if self.completed:
+            prev = self.completed[-1]
+            gap_sec = float(summary["start_sec"]) - float(prev["end_sec"])
+            same_quiet = bool(prev.get("is_quiet")) == bool(summary.get("is_quiet"))
+            sim = _jaccard(
+                _content_tokens(str(prev.get("summary_en", ""))),
+                _content_tokens(str(summary.get("summary_en", ""))),
+            )
+            if same_quiet and gap_sec <= self.cfg.dedup_max_gap_sec and sim >= self.cfg.dedup_jaccard_thresh:
+                prev["end_sec"] = summary["end_sec"]
+                prev["duration_sec"] = round(float(prev["end_sec"]) - float(prev["start_sec"]), 1)
+                prev["time_range"] = f"{format_mmss(prev['start_sec'])}–{format_mmss(prev['end_sec'])}"
+                prev["evidence_end_sec"] = summary["evidence_end_sec"]
+                prev["num_steps"] = int(prev.get("num_steps", 0)) + int(summary.get("num_steps", 0))
+                prev["active_regions_max"] = max(int(prev.get("active_regions_max", 0)), int(summary.get("active_regions_max", 0)))
+                prev["merged_count"] = int(prev.get("merged_count", 1)) + 1
+                prev["close_reason"] = f"{summary['close_reason']} (merged duplicate)"
+                if len(str(summary.get("summary_en", ""))) > len(str(prev.get("summary_en", ""))):
+                    prev["summary_en"] = summary["summary_en"]
+                    prev["title_en"] = summary.get("title_en", summary["summary_en"])
+                    prev["title_vi"] = summary["title_vi"]
+                merged_view = dict(prev)
+                merged_view["merged_into_previous"] = True
+                self.current = None
+                return merged_view
+
         self.completed.append(summary)
         self.current = None
         return summary
@@ -255,11 +278,11 @@ class OnlineEventChapterizer:
         self.current = ch
         reg = int(obs.get("region_count", obs.get("people", 0)))
         ga = str(obs.get("global_action", "silence")).lower()
-        act_vi = _ACTION_VI.get(ga, ga)
+        act_en = _ACTION_EN.get(ga, ga)
         headline = (
-            f"Cảnh #{ch.chapter_id}: Không gian yên tĩnh"
+            f"Scene #{ch.chapter_id}: Quiet background"
             if is_quiet
-            else f"Cảnh mới #{ch.chapter_id}: Phát hiện {max(1, reg)} vùng chuyển động ({act_vi})"
+            else f"New Scene #{ch.chapter_id}: {max(1, reg)} active region(s) ({act_en})"
         )
         return {
             "event_type": "scene_popup",
@@ -269,6 +292,7 @@ class OnlineEventChapterizer:
             "is_quiet": is_quiet,
             "active_regions": reg,
             "initial_action": ga,
+            "headline_en": headline,
             "headline_vi": headline,
             "preview_en": str(obs.get("global_sentence", ga)),
         }
@@ -308,7 +332,7 @@ class OnlineEventChapterizer:
 
             if ch.is_quiet_chapter and not is_quiet:
                 should_close = True
-                close_reason = "Phát hiện chuyển động mới xuất hiện"
+                close_reason = "New foreground motion detected"
             elif not ch.is_quiet_chapter:
                 if is_quiet:
                     ch.silence_streak_sec += dt
@@ -317,24 +341,45 @@ class OnlineEventChapterizer:
 
                 if elapsed >= self.cfg.min_sec and ch.silence_streak_sec >= self.cfg.silence_close_sec:
                     should_close = True
-                    close_reason = f"Kết thúc sớm ({elapsed:.0f}s) — hết chuyển động"
+                    close_reason = f"Closed early ({elapsed:.0f}s) — motion ceased"
                 elif elapsed >= self.cfg.max_sec:
                     should_close = True
-                    close_reason = f"Đạt ngưỡng tối đa ({elapsed:.0f}s) — tách cảnh mới"
-                elif (has_neural_bnd and elapsed >= self.cfg.min_sec
-                      and float(neural_bnd) >= self.cfg.neural_boundary_thresh
-                      and (float(neural_bnd) >= .8
-                           or float(ch.steps[-1].get("boundary_prob") or 0) < self.cfg.neural_boundary_thresh)):
-                    should_close = True
-                    close_reason = f"Learned Boundary Head (Run 020) phát hiện biên cảnh ({elapsed:.0f}s, p={float(neural_bnd):.2f})"
-                elif elapsed >= self.cfg.target_sec:
-                    neural_soft = has_neural_bnd and float(neural_bnd) >= self.cfg.neural_soft_thresh
-                    if neural_soft or major_crowd_shift or sem_sim < self.cfg.soft_sim_thresh or is_quiet:
+                    close_reason = f"Max duration reached ({elapsed:.0f}s) — split chapter"
+                elif has_neural_bnd and elapsed >= self.cfg.min_sec:
+                    bnd_val = float(neural_bnd)
+                    if bnd_val >= self.cfg.neural_boundary_thresh:
+                        ch.neural_bnd_streak += 1
+                    else:
+                        ch.neural_bnd_streak = 0
+                    if bnd_val >= 0.80 or ch.neural_bnd_streak >= max(1, int(self.cfg.neural_boundary_confirm_steps)):
                         should_close = True
                         close_reason = (
-                            f"Tóm tắt linh động ({elapsed:.0f}s) — đổi nhịp hành động"
+                            f"Boundary head detected scene shift ({elapsed:.0f}s, p={bnd_val:.2f})"
+                        )
+                    elif elapsed >= self.cfg.target_sec:
+                        neural_soft = bnd_val >= self.cfg.neural_soft_thresh
+                        if neural_soft or major_crowd_shift or sem_sim < self.cfg.soft_sim_thresh or is_quiet:
+                            should_close = True
+                            close_reason = (
+                                f"Flexible summary ({elapsed:.0f}s) — activity transition"
+                                if elapsed > self.cfg.target_sec + 1.5
+                                else f"Target window reached (~{self.cfg.target_sec:.0f}s)"
+                            )
+                    else:
+                        if major_crowd_shift or sem_sim < self.cfg.shift_sim_thresh:
+                            ch.shift_streak += 1
+                        else:
+                            ch.shift_streak = 0
+                        if ch.shift_streak >= 2:
+                            should_close = True
+                            close_reason = f"Early transition ({elapsed:.0f}s) — action/subject shift"
+                elif elapsed >= self.cfg.target_sec:
+                    if major_crowd_shift or sem_sim < self.cfg.soft_sim_thresh or is_quiet:
+                        should_close = True
+                        close_reason = (
+                            f"Flexible summary ({elapsed:.0f}s) — activity transition"
                             if elapsed > self.cfg.target_sec + 1.5
-                            else f"Đủ khung chuẩn ~{self.cfg.target_sec:.0f}s"
+                            else f"Target window reached (~{self.cfg.target_sec:.0f}s)"
                         )
                 elif elapsed >= self.cfg.min_sec:
                     if major_crowd_shift or sem_sim < self.cfg.shift_sim_thresh:
@@ -343,11 +388,11 @@ class OnlineEventChapterizer:
                         ch.shift_streak = 0
                     if ch.shift_streak >= 2:
                         should_close = True
-                        close_reason = f"Chuyển cảnh sớm ({elapsed:.0f}s) — thay đổi hành động/đối tượng"
+                        close_reason = f"Early transition ({elapsed:.0f}s) — action/subject shift"
             else:
                 if elapsed >= self.cfg.target_sec:
                     should_close = True
-                    close_reason = f"Đoạn nền tĩnh ({elapsed:.0f}s)"
+                    close_reason = f"Quiet interval ({elapsed:.0f}s)"
 
             if should_close:
                 neural_sum = obs.get("neural_chapter_summary")
@@ -389,6 +434,6 @@ class OnlineEventChapterizer:
         dur = end_t - self.current.start_sec
         return self._finalize_current(
             end_sec=end_t,
-            reason=f"Kết thúc luồng video ({dur:.0f}s)",
+            reason=f"End of video stream ({dur:.0f}s)",
             neural_summary_en=neural_summary_en,
         )
