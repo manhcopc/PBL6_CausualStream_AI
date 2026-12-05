@@ -1,5 +1,7 @@
 # Đo CPU và MPS cho các model AI — 26/11/2026
 
+Tài liệu lưu kết quả đo lịch sử. Các model PBL6_AI trong báo cáo đã được gỡ khỏi hệ thống; danh mục hiện tại chỉ gồm `full075` và `scratch110k`.
+
 ## Môi trường và cách đo
 
 - Máy: MacBook Pro M4 Pro, RAM 24 GB, macOS 15.4; Python 3.11.9, PyTorch 2.5.1.

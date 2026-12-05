@@ -19,7 +19,8 @@ class Settings(BaseSettings):
     )
     scratch110k_vocab_path: str | None = Field(default=None, alias="SCRATCH110K_VOCAB_PATH")
     scratch110k_device: str = Field(default="auto", alias="SCRATCH110K_DEVICE")
-    pbl6_device: str = Field(default="auto", alias="PBL6_DEVICE")
+    causal_edge_device: str = Field(default="auto", alias="CAUSAL_EDGE_DEVICE")
+    causal_edge_max_tracks: int = Field(default=4, ge=1, le=8, alias="CAUSAL_EDGE_MAX_TRACKS")
     scratch110k_window_ms: int = Field(default=4000, ge=1000, le=30000, alias="SCRATCH110K_WINDOW_MS")
     scratch110k_interval_ms: int = Field(
         default=4000, ge=250, le=30000, alias="SCRATCH110K_INTERVAL_MS"

@@ -1,16 +1,16 @@
 # CausalStream AI Service
 
-FastAPI inference service with a deterministic Demo provider, seven selectable local caption models, and an optional OpenAI provider. This directory is an independent repository. The Backend connects to it; browsers should connect only to the Backend.
+FastAPI inference service with a deterministic Demo provider, three selectable local model pipelines, and an optional OpenAI provider. This directory is an independent repository. The Backend connects to it; browsers should connect only to the Backend.
 
 ## Chọn model theo phiên
 
-`GET /v1/models` and `GET /internal/v1/models` list seven local model IDs: `full075`, `scratch110k`, `pbl6:online_lvc_v2_purescratch`, `pbl6:online_lvc_chapter_scratch`, `pbl6:online_lvc_scratch`, `pbl6:temporal_attn_scratch`, and `pbl6:s2vt_scratch`. The V2.5 Pure Scratch checkpoint and SDK come from `PBL6_AI_2/pbl6_ai_handoff_v2_5_drive.zip`; the original four PBL6 checkpoints remain available in that bundle. Each item reports installed status, sample count, capture interval, inference window, and output types. `POST /internal/v1/sessions` accepts `model_id` for a LIVE session. The first session loads its checkpoint; sessions using the same model share it. A different model returns `MODEL_BUSY` (409) until all LIVE sessions using the current model have ended. Inference calls are serialized within this single AI worker. Run Uvicorn with **one worker** to preserve the one-model guarantee.
+`GET /v1/models` and `GET /internal/v1/models` list three local model IDs: `full075`, `scratch110k`, and `causal_edge_live`. Each item reports installed status, sample count, capture interval, inference window, and output types. `POST /internal/v1/sessions` accepts `model_id` for a LIVE session. The first session loads its checkpoint; sessions using the same model share it. A different model returns `MODEL_BUSY` (409) until all LIVE sessions using the current model have ended. Inference calls are serialized within this single AI worker. Run Uvicorn with **one worker** to preserve the one-model guarantee.
 
-PBL6 models return `micro_step`, `scene_popup`, and `chapter_summary` messages before the frame's final `no_event` acknowledgement. On session deletion, AI Service also flushes an unfinished chapter in the completion response so Backend can persist it. The optional YOLOX person detector is not one of the seven caption models. Demo does not need checkpoints and remains available even while a real model is selected.
+The optional YOLOX person detector is not a separate selectable model. Demo does not need checkpoints and remains available even while a real model is selected.
 
-The checkpoint files are local assets, excluded from Git. Obtain them from the project owner and place them at the paths in [MODEL_ASSETS.json](MODEL_ASSETS.json). For V2.5, extract `pbl6_ai_package/weights/online_lvc_v2_purescratch.pt` from the owner-supplied V2.5 ZIP into `PBL6_AI/pbl6_ai_package/weights/`; the code, manifest, and `pure_bpe_vocab.json` are tracked. The project has no public weight download URL yet. Verify copied files with `python scripts/verify_model_assets.py all` (or one of `full075`, `scratch110k`, `pbl6`). The Full075 export contains many tokenizer/config files; its `full-manifest.json` validates all of them when the model loads. Missing assets appear as `available: false`; the service still starts in Mock/Demo mode.
+Full075 and Scratch110k checkpoint files are local assets, excluded from Git. Obtain them from the project owner and place them at the paths in [MODEL_ASSETS.json](MODEL_ASSETS.json). Causal Edge has a verified public weight download described in [CAUSAL_EDGE_INTEGRATION.md](CAUSAL_EDGE_INTEGRATION.md). Verify copied files with `python scripts/verify_model_assets.py all` (or one of `full075`, `scratch110k`). The Full075 export contains many tokenizer/config files; its `full-manifest.json` validates all of them when the model loads. Missing assets appear as `available: false`; the service still starts in Mock/Demo mode.
 
-The model catalog includes evaluation snapshots from `PBL6_AI/pbl6_ai_package/weights/MANIFEST.json` where present. These are source-reported values tied to their named evaluation sets; the catalog does not synthesize Accuracy/F1 for models without verified measurements. The AI service periodically expires inactive in-memory sessions and exposes their IDs to the Backend through `/internal/v1/sessions/active` for reconciliation.
+The model catalog does not synthesize Accuracy/F1 for models without verified measurements. The AI service periodically expires inactive in-memory sessions and exposes their IDs to the Backend through `/internal/v1/sessions/active` for reconciliation.
 
 ### Windows PowerShell
 
@@ -19,12 +19,16 @@ From this AI repository, install Python 3.11 and run:
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[real,dev]"
+python -m pip install -e ".[real,dev,edge]"
 Copy-Item .env.example .env
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --workers 1
 ```
 
-`full075` chooses CUDA when available or CPU on Windows; CPU needs substantial memory. `scratch110k` chooses CUDA or CPU by default and can be overridden with `SCRATCH110K_DEVICE`. PBL6 uses CUDA when available or CPU; set `PBL6_DEVICE=cpu` to force CPU. PBL6 MPS is not enabled because its current operators require CPU fallback. On the measured MacBook M4 Pro, Scratch110k CPU was faster than MPS, so `auto` chooses CPU on macOS; `SCRATCH110K_DEVICE=mps` is available for your own benchmark.
+`full075` chooses CUDA when available or CPU on Windows; CPU needs substantial memory. `scratch110k` chooses CUDA or CPU by default and can be overridden with `SCRATCH110K_DEVICE`. On the measured MacBook M4 Pro, Scratch110k CPU was faster than MPS, so `auto` chooses CPU on macOS; `SCRATCH110K_DEVICE=mps` is available for your own benchmark.
+
+## Causal Edge Live
+
+The `causal_edge_live` option integrates the pinned [causal-edge-live-caption](https://github.com/cat1454/causal-edge-live-caption) pipeline into the existing frame WebSocket. It detects people on incoming frames, produces per-person and scene captions, and generates final action events when the session ends. Bounding boxes cover all detected people; `CAUSAL_EDGE_MAX_TRACKS` limits only deeper per-person analysis. Setup and Mac M4 measurements are in [CAUSAL_EDGE_INTEGRATION.md](CAUSAL_EDGE_INTEGRATION.md).
 
 ## Mock mode
 
@@ -42,7 +46,7 @@ Health endpoints: `/healthz` and `/readyz`. API documentation: `http://127.0.0.1
 
 ## OpenAI vision mode
 
-The optional OpenAI provider serves legacy LIVE requests that omit `model_id` when `INFERENCE_PROVIDER=openai`. The six-model picker uses local checkpoints. OpenAI mode checks motion on small grayscale snapshots sampled at most twice per second. When motion starts, it collects a 12-second event window and sends up to 12 snapshots in timestamp order to the OpenAI Responses API for one scene summary in Vietnamese. If `PERSON_DETECTOR_PATH` is enabled, person boxes are still streamed as observations. The summary describes the whole scene.
+The optional OpenAI provider serves legacy LIVE requests that omit `model_id` when `INFERENCE_PROVIDER=openai`. The model picker uses local checkpoints. OpenAI mode checks motion on small grayscale snapshots sampled at most twice per second. When motion starts, it collects a 12-second event window and sends up to 12 snapshots in timestamp order to the OpenAI Responses API for one scene summary in Vietnamese. If `PERSON_DETECTOR_PATH` is enabled, person boxes are still streamed as observations. The summary describes the whole scene.
 
 From this directory, install the service dependencies and set these values in `.env`:
 

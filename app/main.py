@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 provider = build_provider(settings)
 manager = InferenceSessionManager(provider, settings)
 streaming_manager = StreamingManager(settings, provider)
-manager.on_provider_change = lambda selected: setattr(streaming_manager, "provider", selected)
+manager.on_provider_change = streaming_manager.set_provider
 manager.before_release = streaming_manager.wait_for_inference
 manager.after_expire = streaming_manager.reset
 

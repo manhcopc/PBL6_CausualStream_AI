@@ -19,32 +19,32 @@ from app.schemas.streaming import DetectedPerson, FrameMessage, ObservationMessa
 from app.streaming.manager import StreamingManager
 
 
-def test_catalog_exposes_seven_stable_models_and_capture_profiles():
+def test_catalog_exposes_stable_models_and_capture_profiles():
     with TestClient(app) as ac:
         response = ac.get("/v1/models")
         assert response.status_code == 200
         models = {item["model_id"]: item for item in response.json()["items"]}
-        assert set(models) == {
-            "full075", "scratch110k", "pbl6:online_lvc_v2_purescratch",
-            "pbl6:online_lvc_chapter_scratch",
-            "pbl6:online_lvc_scratch", "pbl6:temporal_attn_scratch",
-            "pbl6:s2vt_scratch",
-        }
+        assert set(models) == {"full075", "scratch110k", "causal_edge_live"}
         assert models["scratch110k"]["sample_frames"] == 16
         assert models["scratch110k"]["frame_interval_ms"] == 250
-        assert "chapter_summary" in models["pbl6:online_lvc_chapter_scratch"]["output_types"]
-        v2 = models["pbl6:online_lvc_v2_purescratch"]
-        assert v2["sample_frames"] == 8
-        assert {item["dataset"] for item in v2["training_evaluation"]} == {
-            "Public CSG 389", "UCA official test 207 videos",
-        }
-        chapter_snapshots = models["pbl6:online_lvc_chapter_scratch"]["training_evaluation"]
-        assert {item["dataset"] for item in chapter_snapshots} >= {"Charades", "CCTV"}
+        assert models["causal_edge_live"]["frame_interval_ms"] == 250
+        assert {"bbox", "person_caption", "scene_caption", "action_event"} == set(models["causal_edge_live"]["output_types"])
         assert models["full075"]["training_evaluation"] == []
+        assert models["scratch110k"]["training_evaluation"] == []
         unknown = ac.post("/internal/v1/sessions", json={
             "session_id": "unknown-model", "mode": "LIVE", "model_id": "wrong",
         })
         assert unknown.status_code == 422
+        for removed_id in (
+            "pbl6:online_lvc_v2_purescratch", "pbl6:online_lvc_chapter_scratch",
+            "pbl6:online_lvc_scratch", "pbl6:temporal_attn_scratch",
+            "pbl6:s2vt_scratch",
+        ):
+            removed = ac.post("/internal/v1/sessions", json={
+                "session_id": f"removed-{removed_id}", "mode": "LIVE", "model_id": removed_id,
+            })
+            assert removed.status_code == 422
+            assert removed.json()["error"]["code"] == "UNKNOWN_MODEL"
 
 
 @pytest.mark.asyncio
@@ -65,10 +65,10 @@ async def test_expired_session_is_released_and_removed_from_active_list():
 
 
 def test_catalog_reports_missing_checkpoints_without_loading_torch(tmp_path, monkeypatch):
-    from app.inference import catalog
+    from app.inference import catalog, causal_edge_live
 
     monkeypatch.setattr(catalog, "ROOT", tmp_path)
-    monkeypatch.setattr(catalog, "PBL6_WEIGHTS", tmp_path / "weights")
+    monkeypatch.setattr(causal_edge_live, "VENDOR_ROOT", tmp_path)
     settings = Settings(_env_file=None).model_copy(update={
         "model_checkpoint_path": None,
         "scratch110k_checkpoint_path": None,
@@ -121,32 +121,6 @@ def test_person_observation_contract_rejects_invalid_boxes_and_counts():
         DetectedPerson(track_id="P0", generation=0, bbox=(0.8, 0.2, 0.1, 0.9), bbox_timestamp_ms=500)
     with pytest.raises(ValueError):
         ObservationMessage(stream_id="s", frame_index=1, timestamp_ms=500, persons=[person], number_of_persons_detected=0)
-
-
-@pytest.mark.asyncio
-async def test_final_chapter_is_replayed_on_completion_retry(monkeypatch):
-    import app.streaming.manager as stream_module
-
-    class FakeChapterProvider:
-        def flush(self, _stream_id, _timestamp_ms):
-            return {"chapter_summary": {"start_sec": 0, "end_sec": 2, "title_vi": "Chương cuối"}}
-
-        def model_info(self):
-            return type("ModelInfo", (), {"model_version": "pbl6:online_lvc_chapter_scratch"})()
-
-    monkeypatch.setattr(stream_module, "PBL6InferenceProvider", FakeChapterProvider)
-    service = StreamingManager(Settings(_env_file=None), FakeChapterProvider())
-    state = stream_module.StreamingState(stream_id="chapter-end")
-    state.last_frame_index = 7
-    state.last_timestamp_ms = 2_000
-    service._states[state.stream_id] = state
-
-    first = await service.finalize("chapter-end")
-    second = await service.finalize("chapter-end")
-    assert len(first) == 1
-    assert first[0].event_type == "chapter_summary"
-    assert first[0].caption == "Chương cuối"
-    assert second == first
 
 
 @pytest.mark.asyncio

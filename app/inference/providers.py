@@ -198,64 +198,68 @@ class Scratch110kInferenceProvider(RealInferenceProvider):
         )
 
 
-
-class PBL6InferenceProvider(RealInferenceProvider):
-    """Adapter for one PBL6 checkpoint."""
-
-    sample_count = 8
-
-    def __init__(self, settings: Settings, model_key: str) -> None:
-        super().__init__(settings)
-        self.model_key = model_key
-        self.sessions = {}
+class CausalEdgeInferenceProvider(RealInferenceProvider):
+    """One loaded upstream bundle with isolated state for each stream."""
 
     def load(self) -> None:
         import torch
 
-        from app.inference.catalog import PBL6_WEIGHTS
-        from PBL6_AI.pbl6_ai_package.ai_engine import PBL6AIEngine
+        from app.inference.causal_edge_live import CausalEdgeLiveRuntime
 
-        requested = self.settings.pbl6_device.lower()
+        requested = self.settings.causal_edge_device.lower()
         if requested == "auto":
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        elif requested == "cuda" and torch.cuda.is_available():
-            device = "cuda"
-        elif requested == "cpu":
-            device = "cpu"
+            device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
+        elif requested in {"cpu", "mps", "cuda"}:
+            device = requested
         else:
-            raise RuntimeError("PBL6_DEVICE must be auto, cpu, or an available cuda device.")
-        engine = PBL6AIEngine(weights_dir=PBL6_WEIGHTS, device=device, default_model=self.model_key)
-        engine.get_model(self.model_key)
-        self.runtime = engine
+            raise ValueError("CAUSAL_EDGE_DEVICE must be auto, cpu, mps or cuda")
+        if device == "mps" and not torch.backends.mps.is_available():
+            raise RuntimeError("MPS is unavailable on this host")
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable on this host")
+        runtime = CausalEdgeLiveRuntime(device, self.settings.causal_edge_max_tracks)
+        runtime.load()
+        self.runtime = runtime
         self.ready = True
 
     def initialize_session(self, session_id: str, mode: SessionMode, scenario_id: str | None) -> None:
         super().initialize_session(session_id, mode, scenario_id)
-        self.sessions[session_id] = self.runtime.create_session(
-            session_id, model_key=self.model_key, multi_region=False, step_sec=1.5
-        )
+        self.runtime.initialize_session(session_id)
 
     def release_session(self, session_id: str) -> None:
-        self.sessions.pop(session_id, None)
         if self.runtime is not None:
-            self.runtime._sessions.pop(session_id, None)
+            self.runtime.release_session(session_id)
 
-    def push_frame(self, session_id: str, frame: bytes, timestamp_ms: int) -> dict:
-        from PBL6_AI.pbl6_ai_package.ai_engine import decode_image_bytes_to_bgr
+    async def process_edge_frame(self, session_id: str, frame: bytes,
+                                 frame_index: int, timestamp_ms: int) -> dict:
+        if not self.ready or self.runtime is None:
+            raise ServiceError("MODEL_NOT_READY", "Causal-edge pipeline is unavailable.", 503)
+        try:
+            return await asyncio.to_thread(
+                self.runtime.process_frame, session_id, frame, frame_index, timestamp_ms
+            )
+        except Exception as exc:
+            raise ServiceError("INFERENCE_FAILED", f"Causal-edge frame failed: {exc}", 503) from exc
 
-        return self.sessions[session_id].push_frame(
-            decode_image_bytes_to_bgr(frame), timestamp_sec=timestamp_ms / 1000
-        )
+    async def finalize_edge(self, session_id: str) -> list[dict]:
+        if self.runtime is None:
+            return []
+        return await asyncio.to_thread(self.runtime.finalize, session_id)
 
-    def flush(self, session_id: str, timestamp_ms: int) -> dict:
-        return self.sessions[session_id].flush(end_sec=timestamp_ms / 1000)
+    async def close(self) -> None:
+        if self.runtime is not None:
+            self.runtime.close()
+        self.runtime = None
+        self.ready = False
 
     def model_info(self) -> ModelInfoResponse:
         return ModelInfoResponse(
-            provider="pbl6", provider_type="REAL", model_name=self.model_key,
-            model_version=f"pbl6:{self.model_key}", real_model_ready=self.ready,
+            provider="causal_edge_live", provider_type="REAL",
+            model_name="Causal Edge Live", model_version="causal_edge_live",
+            real_model_ready=self.ready,
             supported_modes=[SessionMode.LIVE] if self.ready else [],
         )
+
 
 
 class OpenAIInferenceProvider(RealInferenceProvider):

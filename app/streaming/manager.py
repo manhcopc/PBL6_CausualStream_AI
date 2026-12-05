@@ -11,9 +11,9 @@ from uuid import NAMESPACE_URL, uuid5
 from app.core.config import Settings
 from app.core.errors import ServiceError
 from app.inference.providers import (
+    CausalEdgeInferenceProvider,
     InferenceProvider,
     OpenAIInferenceProvider,
-    PBL6InferenceProvider,
     RealInferenceProvider,
     Scratch110kInferenceProvider,
 )
@@ -74,7 +74,6 @@ class StreamingState:
     last_timestamp_ms: int = -1
     last_frame_digest: str | None = None
     last_response: CaptionMessage | SegmentBatchMessage | NoEventMessage | ObservationMessage | None = None
-    last_analysis_events: list[AnalysisEventMessage] = field(default_factory=list)
     next_event_index: int = 0
     frames_received: int = 0
     caption_history: list[str] = field(default_factory=list)
@@ -110,6 +109,15 @@ class StreamingManager:
 
             self.person_detector = PersonDetector(settings.person_detector_path)
 
+    def set_provider(self, provider: InferenceProvider) -> None:
+        self.provider = provider
+        if isinstance(provider, CausalEdgeInferenceProvider):
+            self.person_detector = None
+        elif self.person_detector is None and self.settings.person_detector_path:
+            from app.streaming.person_detector import PersonDetector
+
+            self.person_detector = PersonDetector(self.settings.person_detector_path)
+
     async def process_frame(
         self, message: FrameMessage | FlushMessage,
         on_observation: Callable[[ObservationMessage], Awaitable[None]] | None = None,
@@ -136,9 +144,6 @@ class StreamingManager:
                 and digest == state.last_frame_digest
                 and state.last_response is not None
             ):
-                if on_analysis_event is not None:
-                    for event in state.last_analysis_events:
-                        await on_analysis_event(event)
                 return state.last_response
             if message.frame_index <= state.last_frame_index:
                 raise ServiceError(
@@ -153,20 +158,6 @@ class StreamingManager:
                     409,
                 )
             if isinstance(message, FlushMessage):
-                if isinstance(self.provider, PBL6InferenceProvider):
-                    async with self._inference_lock:
-                        result = await asyncio.to_thread(self.provider.flush, message.stream_id, message.timestamp_ms)
-                    events = []
-                    if result.get("chapter_summary"):
-                        event = self._pbl6_event(state, message, "chapter_summary", result["chapter_summary"])
-                        events.append(event)
-                    response = self._no_event(message)
-                    self._record_processed_frame(state, message, digest, response)
-                    state.last_analysis_events = events
-                    if on_analysis_event is not None:
-                        for event in events:
-                            await on_analysis_event(event)
-                    return response
                 response = (
                     await self._process_motion_window(state, message)
                     if isinstance(self.provider, OpenAIInferenceProvider)
@@ -188,29 +179,28 @@ class StreamingManager:
 
             frame = self._decode_frame(message.image_b64)
             validate_image_bytes(frame, self.settings.max_frame_size_mb)
-            if isinstance(self.provider, PBL6InferenceProvider):
-                async with self._inference_lock:
-                    try:
-                        result = await asyncio.to_thread(
-                            self.provider.push_frame, message.stream_id, frame, message.timestamp_ms
-                        )
-                    except Exception as exc:
-                        raise ServiceError("INFERENCE_FAILED", f"PBL6 inference failed: {exc}", 503) from exc
-                events = []
-                if result.get("inferred"):
-                    for event_type in ("micro_step", "scene_popup", "chapter_summary"):
-                        payload = result.get(event_type)
-                        if payload is not None:
-                            event = self._pbl6_event(state, message, event_type, payload)
-                            events.append(event)
-                response = self._no_event(message)
-                self._record_processed_frame(state, message, digest, response)
-                state.last_analysis_events = events
-                if on_analysis_event is not None:
-                    for event in events:
-                        await on_analysis_event(event)
-                return response
             started = perf_counter()
+            if isinstance(self.provider, CausalEdgeInferenceProvider):
+                result = await self.provider.process_edge_frame(
+                    message.stream_id, frame, message.frame_index, message.timestamp_ms
+                )
+                observation = ObservationMessage(
+                    stream_id=message.stream_id, frame_index=message.frame_index,
+                    timestamp_ms=message.timestamp_ms,
+                    persons=[DetectedPerson.model_validate(person) for person in result["persons"]],
+                    number_of_persons_detected=len(result["persons"]),
+                )
+                if on_observation is not None:
+                    await on_observation(observation)
+                if on_analysis_event is not None:
+                    for item in result["events"]:
+                        await on_analysis_event(self._edge_event(
+                            message.stream_id, message.frame_index, message.timestamp_ms, item
+                        ))
+                response = self._no_event(message)
+                response.inference_ms = result["inference_ms"]
+                self._record_processed_frame(state, message, digest, response)
+                return response
             if not isinstance(self.provider, RealInferenceProvider) and self.config.mock_latency_ms:
                 await asyncio.sleep(self.config.mock_latency_ms / 1_000)
 
@@ -296,46 +286,24 @@ class StreamingManager:
             return
 
     async def finalize(self, stream_id: str) -> list[AnalysisEventMessage]:
-        state = self._states.get(stream_id)
-        if (not isinstance(self.provider, PBL6InferenceProvider) or state is None
-            or state.last_frame_index < 0):
+        if not isinstance(self.provider, CausalEdgeInferenceProvider):
             return []
-        if state.last_frame_digest == "flush":
-            return list(state.last_analysis_events)
-        events: list[AnalysisEventMessage] = []
-
-        async def collect(event: AnalysisEventMessage) -> None:
-            events.append(event)
-
-        await self.process_frame(FlushMessage(
-            type="flush", stream_id=stream_id, frame_index=state.last_frame_index + 1,
-            timestamp_ms=state.last_timestamp_ms,
-        ), on_analysis_event=collect)
-        return events
-
-    def _pbl6_event(
-        self, state: StreamingState, message: FrameMessage | FlushMessage,
-        event_type: str, payload: dict,
-    ) -> AnalysisEventMessage:
-        from fastapi.encoders import jsonable_encoder
-
-        data = jsonable_encoder(payload)
-        end_ms = min(message.timestamp_ms, round(float(
-            data.get("end_sec", data.get("t_sec", message.timestamp_ms / 1000))
-        ) * 1000))
-        start_ms = min(end_ms, max(0, round(float(
-            data.get("start_sec", data.get("step_start_sec", end_ms / 1000))
-        ) * 1000)))
-        caption = (data.get("caption") or data.get("headline_vi") or
-                   data.get("title_vi") or data.get("summary_en"))
-        event_index = state.next_event_index
-        state.next_event_index += 1
+        async with self._process_lock:
+            state = self._states.get(stream_id)
+            if state is None or state.last_timestamp_ms < 0:
+                return []
+            results = await self.provider.finalize_edge(stream_id)
+            return [self._edge_event(stream_id, state.last_frame_index,
+                                     state.last_timestamp_ms, item) for item in results]
+    @staticmethod
+    def _edge_event(stream_id: str, frame_index: int, timestamp_ms: int,
+                    item: dict) -> AnalysisEventMessage:
+        key = f"causalstream:edge:{stream_id}:{item['kind']}:{item.get('track_id', '')}:{item['start_ms']}:{item['end_ms']}:{item['caption']}"
         return AnalysisEventMessage(
-            stream_id=message.stream_id, frame_index=message.frame_index,
-            timestamp_ms=message.timestamp_ms,
-            event_id=str(uuid5(NAMESPACE_URL, f"causalstream:pbl6:{message.stream_id}:{event_index}")),
-            event_type=event_type, model_id=self.provider.model_info().model_version,
-            start_ms=start_ms, end_ms=end_ms, caption=caption, payload=data,
+            stream_id=stream_id, frame_index=frame_index, timestamp_ms=timestamp_ms,
+            event_id=str(uuid5(NAMESPACE_URL, key)), event_type=item["kind"],
+            model_id="causal_edge_live", start_ms=item["start_ms"],
+            end_ms=item["end_ms"], caption=item["caption"], payload=item["payload"],
         )
 
     @staticmethod
@@ -349,7 +317,6 @@ class StreamingManager:
         state.last_timestamp_ms = message.timestamp_ms
         state.last_frame_digest = digest
         state.last_response = response
-        state.last_analysis_events = []
         state.frames_received += 1
 
     async def _process_motion_window(

@@ -90,9 +90,9 @@ class InferenceSessionManager:
 
     async def _select_model(self, model_id: str) -> None:
         from app.inference.providers import (
-            PBL6InferenceProvider,
             RealInferenceProvider,
             Scratch110kInferenceProvider,
+            CausalEdgeInferenceProvider,
         )
 
         specs = model_catalog(self.settings)
@@ -132,8 +132,8 @@ class InferenceSessionManager:
                 "scratch110k_checkpoint_path": str(specs[model_id].required_paths[0]),
                 "scratch110k_vocab_path": str(specs[model_id].required_paths[1]),
             }))
-        else:
-            provider = PBL6InferenceProvider(self.settings, model_id.split(":", 1)[1])
+        elif model_id == "causal_edge_live":
+            provider = CausalEdgeInferenceProvider(self.settings)
         try:
             await asyncio.to_thread(provider.load)
         except Exception as exc:

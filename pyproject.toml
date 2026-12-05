@@ -37,6 +37,10 @@ person = [
   "pydeprecate==0.9.0",
   "scipy>=1.13.1,<2",
 ]
+edge = [
+  "gdown>=5.2,<6",
+  "PyYAML>=6,<7",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -51,4 +55,4 @@ target-version = "py311"
 ignore = ["B008"]
 
 [tool.setuptools.packages.find]
-include = ["app*", "PBL6_Full075_Test_077*", "PBL6_AI*"]
+include = ["app*", "PBL6_Full075_Test_077*"]

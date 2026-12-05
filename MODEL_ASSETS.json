@@ -13,10 +13,6 @@
       "weight_sha256": "9e7250e3c9040c53097d2bf3f6b8b1d63f153ff7844787a81b5daf251a0e9d04",
       "vocab_path": "models/scratch110k/vocab_40k.json",
       "vocab_sha256": "beaa43d903d86f6ed6aeb9a719981db0971218aa1f7334fadf9de28062035399"
-    },
-    "pbl6": {
-      "manifest_path": "PBL6_AI/pbl6_ai_package/weights/MANIFEST.json",
-      "weights_dir": "PBL6_AI/pbl6_ai_package/weights"
     }
   }
 }

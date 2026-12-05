@@ -27,25 +27,15 @@ def verify(path: Path, expected: str) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("model", choices=["all", "full075", "scratch110k", "pbl6"], nargs="?", default="all")
+    parser.add_argument("model", choices=["all", "full075", "scratch110k"], nargs="?", default="all")
     args = parser.parse_args()
     assets = json.loads((ROOT / "MODEL_ASSETS.json").read_text(encoding="utf-8"))["assets"]
     chosen = assets if args.model == "all" else {args.model: assets[args.model]}
     valid = True
     for key, item in chosen.items():
-        if key == "pbl6":
-            manifest = json.loads((ROOT / item["manifest_path"]).read_text(encoding="utf-8"))
-            weights = ROOT / item["weights_dir"]
-            valid = verify(weights / "vocabulary.json", manifest["vocabulary_sha256"]) and valid
-            valid = verify(weights / "chapter_vocabulary.json", manifest["chapter_vocabulary_sha256"]) and valid
-            if "pure_bpe_vocab_sha256" in manifest:
-                valid = verify(weights / "pure_bpe_vocab.json", manifest["pure_bpe_vocab_sha256"]) and valid
-            for model in manifest["models"].values():
-                valid = verify(weights / model["file"], model["sha256"]) and valid
-        else:
-            for field, expected in item.items():
-                if field.endswith("_path"):
-                    valid = verify(ROOT / expected, item[field.replace("_path", "_sha256")]) and valid
+        for field, expected in item.items():
+            if field.endswith("_path"):
+                valid = verify(ROOT / expected, item[field.replace("_path", "_sha256")]) and valid
     return 0 if valid else 1
 
 

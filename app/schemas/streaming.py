@@ -26,6 +26,12 @@ class DetectedPerson(BaseModel):
     generation: int = Field(ge=0)
     bbox: tuple[float, float, float, float]
     bbox_timestamp_ms: int = Field(ge=0)
+    action: str | None = None
+    action_conf: float | None = Field(default=None, ge=0, le=1)
+    role: str | None = None
+    carry: list[str] = Field(default_factory=list)
+    caption: str | None = None
+    clarity: str | None = None
 
     @model_validator(mode="after")
     def validate_bbox(self) -> "DetectedPerson":
@@ -112,6 +118,7 @@ class NoEventMessage(BaseModel):
     stream_id: str
     frame_index: int = Field(ge=0)
     timestamp_ms: int = Field(ge=0)
+    inference_ms: float | None = Field(default=None, ge=0)
     subject_track_id: str | None = None
     subject_generation: int | None = Field(default=None, ge=0)
     caption_status: Literal["unknown"] | None = None
@@ -136,7 +143,7 @@ class AnalysisEventMessage(BaseModel):
     frame_index: int = Field(ge=0)
     timestamp_ms: int = Field(ge=0)
     event_id: str
-    event_type: Literal["micro_step", "scene_popup", "chapter_summary"]
+    event_type: Literal["micro_step", "scene_popup", "chapter_summary", "person_caption", "scene_caption", "action_event"]
     model_id: str
     start_ms: int = Field(ge=0)
     end_ms: int = Field(ge=0)
