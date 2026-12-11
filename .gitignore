@@ -27,6 +27,7 @@ PBL6_AI/data/
 
 # Downloaded causal-edge checkpoints remain local to the AI host.
 vendor/causal_edge_live_caption/output/**/*.pt
+vendor/causal_edge_live_caption/output.zip
 
 # The local checkpoint, exported bundle, videos and replay are not source code.
 PBL6_Full075_Test_077/*
