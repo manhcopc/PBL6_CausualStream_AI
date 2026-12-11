@@ -383,7 +383,12 @@ def test_stream_config_supports_memory_ab_test():
         assert updated.json()["memory_enabled"] is False
         assert updated.json()["memory_k"] == 0
         models = ac.get("/v1/models")
-        assert models.json()["items"][0]["streaming_ready"] is True
+        items = models.json()["items"]
+        assert {item["model_id"] for item in items} == {
+            "full075", "scratch110k", "causal_edge_live",
+        }
+        # Fresh clones may have no model checkpoints installed.
+        assert all(item["streaming_ready"] == item["available"] for item in items)
 
 
 @pytest.mark.asyncio
