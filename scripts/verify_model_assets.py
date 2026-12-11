@@ -27,12 +27,12 @@ def verify(path: Path, expected: str) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("model", choices=["all", "full075", "scratch110k"], nargs="?", default="all")
+    parser.add_argument("model", choices=["all", "full075", "scratch110k", "causal_edge_live"], nargs="?", default="all")
     args = parser.parse_args()
     assets = json.loads((ROOT / "MODEL_ASSETS.json").read_text(encoding="utf-8"))["assets"]
     chosen = assets if args.model == "all" else {args.model: assets[args.model]}
     valid = True
-    for key, item in chosen.items():
+    for item in chosen.values():
         for field, expected in item.items():
             if field.endswith("_path"):
                 valid = verify(ROOT / expected, item[field.replace("_path", "_sha256")]) and valid

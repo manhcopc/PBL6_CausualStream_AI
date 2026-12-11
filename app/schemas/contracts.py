@@ -21,6 +21,7 @@ class Decision(StrEnum):
 
 
 class CreateInferenceSessionRequest(BaseModel):
+    exclusive: bool = False
     session_id: str
     mode: SessionMode
     scenario_id: str | None = None

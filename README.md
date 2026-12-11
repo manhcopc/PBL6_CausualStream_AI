@@ -1,5 +1,7 @@
 # CausalStream AI Service
 
+Hướng dẫn cài mới trên **macOS / Windows**: [PORTABLE_SETUP.md](PORTABLE_SETUP.md).
+
 FastAPI inference service with a deterministic Demo provider, three selectable local model pipelines, and an optional OpenAI provider. This directory is an independent repository. The Backend connects to it; browsers should connect only to the Backend.
 
 ## Chọn model theo phiên

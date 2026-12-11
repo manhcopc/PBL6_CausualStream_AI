@@ -25,6 +25,7 @@ class InferenceSessionState:
     status: SessionStatus
     scenario_id: str | None
     model_id: str | None = None
+    exclusive: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     last_accessed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     last_frame_index: int = -1
@@ -59,9 +60,14 @@ class InferenceSessionManager:
         cached = self._completed.get(session_id)
         return cached[1] if cached is not None else None
 
-    async def create(self, session_id: str, mode: SessionMode, scenario_id: str | None, model_id: str | None = None) -> InferenceSessionResponse:
+    async def create(self, session_id: str, mode: SessionMode, scenario_id: str | None, model_id: str | None = None, *, exclusive: bool = False) -> InferenceSessionResponse:
         async with self._global_lock:
             self._cleanup_expired_unlocked()
+            if mode == SessionMode.LIVE and any(
+                state.mode == SessionMode.LIVE and (exclusive or state.exclusive)
+                for state in self._sessions.values()
+            ):
+                raise ServiceError("MODEL_BUSY", "AI is processing another session.", 409)
             if len(self._sessions) >= self.settings.max_active_sessions:
                 raise ServiceError("MAX_SESSIONS_REACHED", "Maximum active inference sessions reached.", 503)
             if mode == SessionMode.LIVE and model_id is not None:
@@ -76,6 +82,7 @@ class InferenceSessionManager:
                 status=SessionStatus.ACTIVE,
                 scenario_id=scenario_id,
                 model_id=model_id,
+                exclusive=exclusive,
             )
             self._sessions[session_id] = state
             return InferenceSessionResponse(

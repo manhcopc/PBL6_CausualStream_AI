@@ -28,7 +28,10 @@ async def create_session(
     payload: CreateInferenceSessionRequest,
     session_manager: InferenceSessionManager = Depends(get_manager),
 ) -> InferenceSessionResponse:
-    return await session_manager.create(payload.session_id, payload.mode, payload.scenario_id, payload.model_id)
+    return await session_manager.create(
+        payload.session_id, payload.mode, payload.scenario_id, payload.model_id,
+        exclusive=payload.exclusive,
+    )
 
 
 @router.post("/internal/v1/sessions/{session_id}/infer", response_model=PredictionResponse)

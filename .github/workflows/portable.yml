@@ -1,0 +1,31 @@
+name: Portable runtime
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      AUTH_MODE: disabled
+      INFERENCE_PROVIDER: mock
+      DATABASE_URL: sqlite:///./portable-ci.sqlite3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -e ".[dev]"
+      - run: python scripts/setup.py --help
+      - run: python scripts/local.py --help
+      - run: python -m pytest -q
